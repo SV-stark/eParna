@@ -1,13 +1,13 @@
 [package]
 name = "eparna"
-version = "0.9.3"
+version = "0.10.0"
 edition = "2024"
 # Minimum supported Rust version. Edition 2024 requires Rust 1.85 or newer,
 # ebook-rs 0.19.0 requires Rust 1.88, and the locked dependency graph
-# (e.g. ordered-float 5.5.0) requires Rust 1.90; declaring it explicitly
-# makes cargo enforce the floor and keeps dependabot, cargo-deny and the CI
-# toolchain honest about it.
-rust-version = "1.90"
+# (e.g. rfd 0.18, hayro-jbig2 0.3.1, oo7 0.6) requires Rust 1.92; declaring
+# it explicitly makes cargo enforce the floor and keeps dependabot, cargo-deny
+# and the CI toolchain honest about it.
+rust-version = "1.92"
 description = "A fast, lightweight, cross-platform ebook reader written in pure Rust"
 authors = ["SV-stark"]
 license = "MIT"
@@ -45,8 +45,8 @@ icon = [
 ]
 
 [dependencies]
-gpui-kit = { version = "0.10.0", features = ["gpui-fast"] }
-ebook-rs = { version = "0.20.0", default-features = false, features = [
+gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
+ebook-rs = { version = "0.21.0", default-features = false, features = [
     "serde",
     "opds",
     "pdf",
@@ -55,7 +55,7 @@ ebook-rs = { version = "0.20.0", default-features = false, features = [
 ] }
 base64 = "0.23"
 flate2 = "1"
-rfd = "0.17"
+rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tts = "0.26"

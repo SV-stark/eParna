@@ -63,6 +63,15 @@ pub struct Annotation {
     /// Highlight color: "yellow", "green", "blue", "pink", "purple"
     #[serde(default = "default_highlight_color")]
     pub color: String,
+    /// Annotation style: "highlight", "underline", or "squiggly".
+    #[serde(default)]
+    pub style: String,
+    /// Exact block index within the rendered section (for range-anchored highlights).
+    #[serde(default)]
+    pub block_index: Option<usize>,
+    /// Exact UTF-8 byte range within `block_index` (for range-anchored highlights).
+    #[serde(default)]
+    pub char_range: Option<(usize, usize)>,
 }
 
 impl Default for Annotation {
@@ -74,11 +83,22 @@ impl Default for Annotation {
             kind: "highlight".into(),
             created: String::new(),
             color: "yellow".into(),
+            style: "highlight".into(),
+            block_index: None,
+            char_range: None,
         }
     }
 }
 
 impl Annotation {
+    pub fn effective_style(&self) -> &str {
+        match self.style.as_str() {
+            "underline" => "underline",
+            "squiggly" => "squiggly",
+            _ => "highlight",
+        }
+    }
+
     pub fn is_highlight(&self) -> bool {
         match self.kind.as_str() {
             "highlight" => true,
@@ -192,6 +212,15 @@ pub struct PersistedState {
     /// Persisted reader sidebar width in logical pixels.
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    /// Whether Bionic Reading bold-prefix emphasis is enabled.
+    #[serde(default)]
+    pub bionic_reading: bool,
+    /// Whether true viewport pagination mode is enabled.
+    #[serde(default)]
+    pub paginated_mode: bool,
+    /// Whether automatic soft hyphenation is enabled.
+    #[serde(default)]
+    pub hyphenation: bool,
 }
 
 impl Default for PersistedState {
@@ -218,6 +247,9 @@ impl Default for PersistedState {
             library_view_mode: "grid".into(),
             sidebar_open: false,
             sidebar_width: 260.0,
+            bionic_reading: false,
+            paginated_mode: false,
+            hyphenation: false,
         }
     }
 }
@@ -366,6 +398,9 @@ mod tests {
             kind: String::new(),
             created: "0".into(),
             color: "yellow".into(),
+            style: String::new(),
+            block_index: None,
+            char_range: None,
         };
         assert!(legacy_hl.is_highlight());
         assert!(legacy_hl.summary().contains("[Y]"));
@@ -377,6 +412,9 @@ mod tests {
             kind: String::new(),
             created: "0".into(),
             color: "blue".into(),
+            style: String::new(),
+            block_index: None,
+            char_range: None,
         };
         assert!(!legacy_note.is_highlight());
         assert_eq!(legacy_note.summary(), "Remember this");

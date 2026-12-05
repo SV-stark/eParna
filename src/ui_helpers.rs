@@ -1,11 +1,7 @@
 use crate::library::truncate;
 use base64::Engine as _;
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::{
-    button::{Button, ButtonVariants},
-    progress::Progress,
-    text::TextView,
-};
+use gpui_kit::component::{Icon, IconName, Sizable, progress::Progress, tag::Tag, text::TextView};
 use gpui_kit::*;
 
 #[derive(Clone, Copy)]
@@ -78,7 +74,7 @@ pub fn theme_swatch(
         .id(id)
         .w(px(98.0))
         .px_2()
-        .py_1()
+        .py_1p5()
         .gap_1()
         .items_center()
         .rounded_md()
@@ -90,12 +86,35 @@ pub fn theme_swatch(
         } else {
             swatch_palette.border
         })
+        .hover(|s| {
+            if selected {
+                s
+            } else {
+                s.border_color(swatch_palette.muted)
+            }
+        })
         .on_click(on_click)
         .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Aa"),
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(div().w(px(12.0)))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Aa"),
+                )
+                .child(if selected {
+                    div().w(px(12.0)).flex().justify_end().child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(accent_border),
+                    )
+                } else {
+                    div().w(px(12.0))
+                }),
         )
         .child(
             div()
@@ -195,9 +214,50 @@ pub fn theme_palette_for(theme: &str, custom_bg: &str, custom_fg: &str) -> Theme
 
 pub fn section_heading(text: &str) -> AnyElement {
     div()
-        .text_size(px(15.0))
+        .text_base()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.to_string())
+        .into_any_element()
+}
+
+pub fn empty_state(
+    icon: IconName,
+    title: &str,
+    description: &str,
+    palette: ThemePalette,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .p_6()
+        .gap_2()
+        .items_center()
+        .rounded_lg()
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            div()
+                .p_2()
+                .rounded_full()
+                .bg(palette.bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(Icon::new(icon).text_color(palette.muted)),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.fg)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.muted)
+                .text_align(TextAlign::Center)
+                .child(description.to_string()),
+        )
         .into_any_element()
 }
 
@@ -223,36 +283,65 @@ pub fn cover_art(
         Some(uri) => div()
             .w(px(w))
             .h(px(h))
-            .rounded_sm()
+            .rounded_md()
+            .border_1()
+            .border_color(palette.border)
+            .shadow_sm()
             .overflow_hidden()
             .child(TextView::html(
                 id,
                 format!("<img src=\"{uri}\" width=\"{w}\" height=\"{h}\"/>"),
             ))
             .into_any_element(),
-        None => v_flex()
-            .w(px(w))
-            .h(px(h))
-            .p_2()
-            .justify_between()
-            .rounded_sm()
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .text_size(px(if w < 100.0 { 10.0 } else { 12.0 }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(truncate(title, if w < 100.0 { 22 } else { 42 })),
-            )
-            .child(div().text_size(px(10.0)).text_color(palette.muted).child(
-                if format.is_empty() {
-                    "EBOOK".to_string()
-                } else {
-                    format.to_uppercase()
-                },
-            ))
-            .into_any_element(),
+        None => {
+            let fmt_label = if format.is_empty() {
+                "EBOOK".to_string()
+            } else {
+                format.to_uppercase()
+            };
+            let is_mini = w < 90.0;
+            h_flex()
+                .w(px(w))
+                .h(px(h))
+                .rounded_md()
+                .bg(palette.bg)
+                .border_1()
+                .border_color(palette.border)
+                .shadow_sm()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(if is_mini { 4.0 } else { 6.0 }))
+                        .h_full()
+                        .bg(palette.border),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .h_full()
+                        .p(px(if is_mini { 5.0 } else { 10.0 }))
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(if is_mini { 9.0 } else { 12.0 }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.fg)
+                                .child(truncate(title, if is_mini { 18 } else { 42 })),
+                        )
+                        .child(if is_mini {
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(palette.muted)
+                                .child(fmt_label)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .child(Tag::secondary().xsmall().child(fmt_label))
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        }
     }
 }
 
@@ -280,10 +369,10 @@ pub fn grid_tile(
         pct,
     } = meta;
     v_flex()
-        .w(px(164.0))
+        .w(px(176.0))
         .gap_2()
-        .p_2()
-        .rounded_md()
+        .p_2p5()
+        .rounded_lg()
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
@@ -299,22 +388,37 @@ pub fn grid_tile(
                     &title,
                     &format,
                     palette,
-                    144.0,
-                    196.0,
+                    156.0,
+                    210.0,
                 ))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(truncate(&title, 32)),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(truncate(&title, 30)),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .text_color(palette.muted)
-                        .child(truncate(&subtitle, 36)),
+                        .child(truncate(&subtitle, 34)),
                 )
-                .child(Progress::new(format!("{id}-p")).value(pct)),
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Progress::new(format!("{id}-p")).value(pct)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(palette.muted)
+                                .child(format!("{pct:.0}%")),
+                        ),
+                ),
         )
         .child(actions)
         .into_any_element()
@@ -335,10 +439,10 @@ pub fn wide_tile(
         pct,
     } = meta;
     h_flex()
-        .w(px(348.0))
+        .w(px(360.0))
         .gap_3()
-        .p_2()
-        .rounded_md()
+        .p_3()
+        .rounded_lg()
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
@@ -353,81 +457,69 @@ pub fn wide_tile(
                     &title,
                     &format,
                     palette,
-                    72.0,
-                    100.0,
+                    74.0,
+                    104.0,
                 )),
         )
         .child(
             v_flex()
                 .flex_1()
-                .gap_1()
+                .min_w_0()
+                .gap_1p5()
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(truncate(&title, 40)),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(truncate(&title, 38)),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .text_color(palette.muted)
-                        .child(truncate(&subtitle, 48)),
+                        .child(truncate(&subtitle, 44)),
                 )
-                .child(Progress::new(format!("{id}-p")).value(pct))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Progress::new(format!("{id}-p")).value(pct)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(palette.muted)
+                                .child(format!("{pct:.0}%")),
+                        ),
+                )
                 .child(actions),
-        )
-        .into_any_element()
-}
-
-pub fn cycle_row(
-    label: &str,
-    value: &str,
-    id: &str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    h_flex()
-        .gap_3()
-        .items_center()
-        .child(
-            div()
-                .w(px(96.0))
-                .text_size(px(12.0))
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .w(px(108.0))
-                .text_size(px(12.0))
-                .child(value.to_string()),
-        )
-        .child(
-            Button::new(format!("{id}-cycle"))
-                .ghost()
-                .label("Change")
-                .on_click(on_click),
         )
         .into_any_element()
 }
 
 pub fn setting_row(label: &str, value: String, minus: AnyElement, plus: AnyElement) -> AnyElement {
     h_flex()
-        .gap_3()
+        .w_full()
+        .justify_between()
         .items_center()
+        .gap_3()
         .child(
             div()
-                .w(px(96.0))
-                .text_size(px(12.0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .child(label.to_string()),
         )
         .child(
             h_flex()
-                .gap_1()
+                .gap_1p5()
                 .items_center()
                 .child(minus)
                 .child(
                     div()
                         .w(px(64.0))
-                        .text_size(px(12.0))
+                        .text_xs()
                         .text_align(TextAlign::Center)
                         .child(value),
                 )

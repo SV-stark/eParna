@@ -1,4 +1,5 @@
 mod config;
+mod css_cascade;
 mod export;
 mod html_utils;
 mod library;
@@ -12,12 +13,16 @@ use base64::Engine as _;
 use ebook_rs::SearchResult;
 use gpui_kit::base::{TextSelection, h_flex, v_flex};
 use gpui_kit::component::{
-    Root,
+    Icon, IconName, Root, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     progress::Progress,
     scroll::{ScrollableElement, Scrollbar},
     select::{Select, SelectEvent, SelectState},
+    separator::Separator,
+    spinner::Spinner,
+    tab::{Tab, TabBar},
+    tag::Tag,
     text::TextView,
     theme::{Theme, ThemeMode},
 };
@@ -27,16 +32,17 @@ use std::path::PathBuf;
 
 use crate::config::{load_state, save_state};
 use crate::export::{
-    export_book_bytes, format_annotations_markdown, format_annotations_w3c_json, format_book_info,
-    format_citations, format_validation, is_supported_output_format, optimize_book_epub3,
-    sanitize_filename,
+    build_sync_state, export_book_bytes, format_annotations_markdown, format_annotations_w3c_json,
+    format_book_info, format_citations, format_validation, is_supported_output_format,
+    merge_sync_state, optimize_book_epub3, sanitize_filename,
 };
 use crate::html_utils::*;
 use crate::library::*;
 use crate::models::*;
 use crate::network::*;
 use crate::renderer::{
-    ImageCache, ProgressScrubber, RenderConfig, is_palette_dark, render_ebook_dom,
+    ImageCache, LinkPosSlot, PreparedDom, ProgressScrubber, RenderConfig, SelectionAnchorSlot,
+    is_palette_dark,
 };
 use crate::stardict::StarDict;
 use crate::ui_helpers::*;
@@ -57,11 +63,46 @@ fn notify_simple(window: &mut Window, cx: &mut Context<ReaderView>, title: &str,
     );
 }
 
+fn sanitize_theme_for(theme: &str) -> Option<ebook_rs::ThemeMode> {
+    match theme {
+        "Dark" | "OLED Black" | "Nord" | "Solarized Dark" => Some(ebook_rs::ThemeMode::Dark),
+        "Sepia" | "Solarized" => Some(ebook_rs::ThemeMode::Sepia),
+        "E-Ink" => Some(ebook_rs::ThemeMode::HighContrast),
+        _ => None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreparedRenderCacheKey {
+    id_prefix: String,
+    theme: String,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    font_family: String,
+    text_align: String,
+    rtl_mode: bool,
+    bionic_reading: bool,
+    hyphenation: bool,
+    column_px_bits: u32,
+    active_search: Option<String>,
+    tts_highlight: Option<String>,
+    annotations_sig: Vec<AnnotationCacheSig>,
+}
+
+type AnnotationCacheSig = (
+    String,
+    String,
+    String,
+    Option<usize>,
+    Option<(usize, usize)>,
+);
+
 struct ReaderView {
     state: PersistedState,
     show_library: bool,
 
-    book: Option<ebook_rs::Book>,
+    book: Option<std::sync::Arc<ebook_rs::Book>>,
+    book_pool: std::sync::Arc<ebook_rs::BookPool>,
     book_path: Option<PathBuf>,
     current: usize,
     html: String,
@@ -103,13 +144,25 @@ struct ReaderView {
     opds_url_input: Entity<InputState>,
     opds_entries: Vec<(String, String)>,
     opds_status: String,
+    opds_expanded: bool,
 
     dictionary_input: Entity<InputState>,
     dictionary_result: String,
     stardict: Option<StarDict>,
     stardict_name: String,
+    dict_registry: ebook_rs::DictionaryRegistry,
+    ade_pages: Vec<ebook_rs::AdePageEntry>,
+    bionic_reading: bool,
+    paginated_mode: bool,
+    current_page: usize,
+    total_pages: usize,
+    hyphenation: bool,
+    book_lang: String,
+    loaded_font_books: HashSet<String>,
+    prewarmed_dom: std::sync::Arc<std::sync::Mutex<Option<(usize, ebook_rs::EbookDomTree)>>>,
 
     search_regex: bool,
+    search_case_sensitive: bool,
     toc_search_input: Entity<InputState>,
     toc_matches: Vec<(String, String, usize)>,
     covers: HashMap<String, String>,
@@ -120,6 +173,8 @@ struct ReaderView {
 
     panel: Panel,
     modal: Option<Modal>,
+    xray_modal: Option<ebook_rs::XRayIndex>,
+    footnote_popover: Option<(String, String, Option<Point<Pixels>>)>,
 
     passphrase_pending: Option<PathBuf>,
     passphrase_input: Entity<InputState>,
@@ -138,6 +193,9 @@ struct ReaderView {
 
     // Highlight color selection: yellow, green, blue, pink, purple
     highlight_color: String,
+    highlight_style: String,
+    selection_anchor: SelectionAnchorSlot,
+    last_link_pos: LinkPosSlot,
 
     // Library shelf filter: 0 = All, 1 = Reading, 2 = Favorites, 3 = Finished, 4 = Want to Read
     library_shelf_filter: usize,
@@ -165,6 +223,8 @@ struct ReaderView {
     cached_column_px: f32,
     cached_dom: Option<ebook_rs::EbookDomTree>,
     cached_dom2: Option<(usize, ebook_rs::EbookDomTree)>,
+    prepared_render_cache:
+        std::cell::RefCell<HashMap<usize, (PreparedRenderCacheKey, PreparedDom)>>,
     image_cache: ImageCache,
 
     // Resizable & collapsible sidebar, export format picker, synced gpui-kit theme mode
@@ -177,6 +237,7 @@ struct ReaderView {
     tts_speaking: bool,
     tts_rate: f32,
     tts_text: String,
+    tts_active_snippet: Option<String>,
 }
 
 impl ReaderView {
@@ -311,6 +372,9 @@ impl ReaderView {
         self.state.custom_fg = self.custom_fg.clone();
         self.state.sidebar_open = self.sidebar_open;
         self.state.sidebar_width = self.sidebar_width;
+        self.state.bionic_reading = self.bionic_reading;
+        self.state.paginated_mode = self.paginated_mode;
+        self.state.hyphenation = self.hyphenation;
         self.save_state();
     }
 
@@ -342,6 +406,9 @@ impl ReaderView {
 
         let sidebar_open = st.sidebar_open;
         let sidebar_width = st.sidebar_width.clamp(180.0, 480.0);
+        let bionic_reading = st.bionic_reading;
+        let paginated_mode = st.paginated_mode;
+        let hyphenation = st.hyphenation;
         let mut view = Self {
             font_size: st.font_size,
             line_height: st.line_height,
@@ -360,6 +427,11 @@ impl ReaderView {
             state: st,
             show_library: true,
             book: None,
+            book_pool: std::sync::Arc::new(ebook_rs::BookPool::new(ebook_rs::BookPoolConfig {
+                max_entries: 8,
+                max_bytes: 256 * 1024 * 1024,
+                idle_ttl: Some(std::time::Duration::from_secs(900)),
+            })),
             book_path: None,
             current: 0,
             html: String::new(),
@@ -382,11 +454,23 @@ impl ReaderView {
             opds_url_input,
             opds_entries: Vec::new(),
             opds_status: String::new(),
+            opds_expanded: false,
             dictionary_input,
             dictionary_result: String::new(),
             stardict: None,
             stardict_name: String::new(),
+            dict_registry: ebook_rs::DictionaryRegistry::new(),
+            ade_pages: Vec::new(),
+            bionic_reading,
+            paginated_mode,
+            current_page: 0,
+            total_pages: 1,
+            hyphenation,
+            book_lang: "en".into(),
+            loaded_font_books: HashSet::new(),
+            prewarmed_dom: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_regex: false,
+            search_case_sensitive: false,
             toc_search_input,
             passphrase_pending: None,
             passphrase_input,
@@ -399,11 +483,16 @@ impl ReaderView {
             reading_start: std::time::Instant::now(),
             panel: Panel::None,
             modal: None,
+            xray_modal: None,
+            footnote_popover: None,
             find_in_page_input,
             show_find_bar: false,
             active_search_query: String::new(),
             rtl_mode: false,
             highlight_color: "yellow".into(),
+            highlight_style: "highlight".into(),
+            selection_anchor: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            last_link_pos: std::sync::Arc::new(std::sync::Mutex::new(None)),
             library_shelf_filter: 0,
             zen_mode: false,
             nav_history: Vec::new(),
@@ -423,6 +512,7 @@ impl ReaderView {
             cached_column_px: 0.0,
             cached_dom: None,
             cached_dom2: None,
+            prepared_render_cache: std::cell::RefCell::new(HashMap::new()),
             image_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             sidebar_open,
             sidebar_width,
@@ -433,6 +523,7 @@ impl ReaderView {
             tts_speaking: false,
             tts_rate: 1.0,
             tts_text: String::new(),
+            tts_active_snippet: None,
         };
 
         view.focus_handle.focus(window, cx);
@@ -516,30 +607,32 @@ impl ReaderView {
         let bg = cx.background_executor().clone();
         let path_bg = path.clone();
         let passphrase_bg = passphrase.clone();
+        let pool_bg = std::sync::Arc::clone(&self.book_pool);
         cx.spawn_in(window, async move |view, cx| {
             let parsed = bg
                 .spawn(async move {
-                    let book_result: Result<ebook_rs::Book, ebook_rs::EbookError> =
-                        if let Some(pp) = &passphrase_bg {
-                            std::fs::read(&path_bg)
-                                .map_err(ebook_rs::EbookError::from)
-                                .and_then(|bytes| {
-                                    let title = path_bg
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("eBook");
-                                    ebook_rs::Book::from_bytes_with_passphrase(&bytes, title, pp)
-                                })
-                        } else {
-                            open_book_path(&path_bg)
-                        };
-                    let mut book = book_result?;
-                    book.layout_mut().asset_delivery =
-                        ebook_rs::AssetDeliveryStrategy::InlinedStyle;
-                    if book.locations().total_locations == 0 {
-                        book.generate_locations(1000);
-                    }
-                    let key = path_bg.to_string_lossy().to_string();
+                    let key_str = path_bg.to_string_lossy().to_string();
+                    let pool_key = if let Some(pp) = &passphrase_bg {
+                        format!("{key_str}#pp={}", simple_hash(pp))
+                    } else {
+                        key_str.clone()
+                    };
+                    let book = pool_bg.get_or_load_with(&pool_key, || {
+                        let book_result: Result<ebook_rs::Book, ebook_rs::EbookError> =
+                            if let Some(pp) = &passphrase_bg {
+                                ebook_rs::Book::from_file_with_passphrase(&path_bg, pp)
+                            } else {
+                                open_book_path(&path_bg)
+                            };
+                        let mut book = book_result?;
+                        book.layout_mut().asset_delivery =
+                            ebook_rs::AssetDeliveryStrategy::InlinedStyle;
+                        if book.locations().total_locations == 0 {
+                            book.generate_locations(1000);
+                        }
+                        Ok(book)
+                    })?;
+                    let key = key_str;
                     let cover = cache_cover_to_disk(&book, &key);
                     let file_size = std::fs::metadata(&path_bg).map(|m| m.len()).unwrap_or(0);
                     let content_hash = if file_size <= 32 * 1024 * 1024 {
@@ -549,6 +642,7 @@ impl ReaderView {
                     };
                     let items = build_toc_items(&book);
                     let landmarks = build_landmark_items(&book);
+                    let ade_pages = book.ade_page_map();
                     let total = book.sections().len();
                     let step = (total / 40).max(1);
                     let chapter_ticks: Vec<f32> = (1..total)
@@ -568,6 +662,7 @@ impl ReaderView {
                         content_hash,
                         items,
                         landmarks,
+                        ade_pages,
                         chapter_ticks,
                     ))
                 })
@@ -576,7 +671,7 @@ impl ReaderView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.busy_message = None;
                 match parsed {
-                    Ok((book, cover, content_hash, items, landmarks, chapter_ticks)) => {
+                    Ok((book, cover, content_hash, items, landmarks, ade_pages, chapter_ticks)) => {
                         view.finish_open_book(
                             path,
                             book,
@@ -584,6 +679,7 @@ impl ReaderView {
                             content_hash,
                             items,
                             landmarks,
+                            ade_pages,
                             chapter_ticks,
                             window,
                             cx,
@@ -617,26 +713,53 @@ impl ReaderView {
     fn finish_open_book(
         &mut self,
         path: PathBuf,
-        book: ebook_rs::Book,
+        book: std::sync::Arc<ebook_rs::Book>,
         cover: String,
         content_hash: String,
         items: Vec<TocItem>,
         landmarks: Vec<LandmarkItem>,
+        ade_pages: Vec<ebook_rs::AdePageEntry>,
         chapter_ticks: Vec<f32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
+        self.ade_pages = ade_pages;
         let title = book.metadata().title.clone();
         window.set_window_title(&format!("{} — eParna", title));
 
-        // Detect Manga / Comic Right-to-Left (RTL) reading flow
+        // Detect Manga / Comic Right-to-Left (RTL) reading flow and book language
         self.rtl_mode = book.metadata().direction == ebook_rs::PageProgressionDirection::Rtl;
+        self.book_lang = book
+            .detect_language()
+            .unwrap_or_else(|| book.metadata().language().to_string());
 
         let author = book.metadata().creator().to_string();
         let format = detect_format_label(&path);
         let total = book.sections().len();
         let key = path.to_string_lossy().to_string();
+        if !self.loaded_font_books.contains(&key) {
+            self.loaded_font_books.insert(key.clone());
+            let mut font_blobs: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
+            let mut total_bytes = 0usize;
+            for item in book.manifest().values() {
+                let lower = item.full_path.to_ascii_lowercase();
+                if (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+                    && let Ok((bytes, _)) = book.get_resource_bytes(&item.full_path)
+                    && !bytes.is_empty()
+                    && total_bytes + bytes.len() <= 32 * 1024 * 1024
+                {
+                    total_bytes += bytes.len();
+                    font_blobs.push(std::borrow::Cow::Owned(bytes));
+                    if font_blobs.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            if !font_blobs.is_empty() {
+                let _ = cx.text_system().add_fonts(font_blobs);
+            }
+        }
         let saved = self
             .state
             .recent
@@ -806,9 +929,15 @@ impl ReaderView {
         }
     }
 
-    fn load_current(&mut self, _cx: &mut Context<Self>) {
+    fn load_current(&mut self, cx: &mut Context<Self>) {
         self.stop_tts();
         self.tts_text.clear();
+        self.current_page = 0;
+        self.total_pages = 1;
+        self.footnote_popover = None;
+        if let Ok(mut slot) = self.selection_anchor.lock() {
+            *slot = None;
+        }
         self.cached_word_count = 0;
         self.cached_progress = 0.0;
         self.cached_book_progress = None;
@@ -819,10 +948,18 @@ impl ReaderView {
         self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
         self.cached_dom = None;
         self.cached_dom2 = None;
+        self.prepared_render_cache.borrow_mut().clear();
         self.html.clear();
         self.cached_constrained_html.clear();
         let column_px = (self.max_width - 2.0 * self.margin).max(160.0);
         if let Some(book) = &self.book {
+            let prewarmed = self
+                .prewarmed_dom
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .filter(|(idx, _)| *idx == self.current)
+                .map(|(_, d)| d);
             match book.get_section(self.current) {
                 Ok(sec) => {
                     self.cached_word_count = book
@@ -832,9 +969,27 @@ impl ReaderView {
                         .map(|t| t.len())
                         .unwrap_or_else(|| sec.plain_text.split_whitespace().count());
                     self.tts_text = sec.plain_text.clone();
-                    self.cached_footnotes = sec.extract_footnotes();
-                    let inlined_svg = inline_svg_images(&sec.processed_html, book, &sec.full_path);
-                    self.cached_dom = Some(ebook_rs::EbookDomTree::parse(&inlined_svg));
+                    self.cached_footnotes = book.footnotes_for_section(self.current);
+                    if let Some(dom) = prewarmed
+                        && !self.bionic_reading
+                        && sanitize_theme_for(&self.theme).is_none()
+                    {
+                        self.cached_dom = Some(dom);
+                    } else {
+                        let inlined_svg =
+                            inline_svg_images(&sec.processed_html, book, &sec.full_path);
+                        let sanitize_opts = ebook_rs::SanitizeOptions {
+                            remap_colors_for_theme: sanitize_theme_for(&self.theme),
+                            ..Default::default()
+                        };
+                        let sanitized = ebook_rs::sanitize_xhtml(&inlined_svg, &sanitize_opts);
+                        let final_html = if self.bionic_reading {
+                            ebook_rs::transform_bionic_reading(&sanitized)
+                        } else {
+                            sanitized
+                        };
+                        self.cached_dom = Some(ebook_rs::EbookDomTree::parse(&final_html));
+                    }
                 }
                 Err(e) => {
                     let err_html = format!("<p>Error: {}</p>", e);
@@ -842,12 +997,67 @@ impl ReaderView {
                     self.html = err_html;
                 }
             }
+            // Background pre-warm for section + 1
+            let next_sec = self.current + 1;
+            if next_sec < book.sections().len() {
+                let book_bg = std::sync::Arc::clone(book);
+                let prewarm_slot = std::sync::Arc::clone(&self.prewarmed_dom);
+                let img_cache_bg = std::sync::Arc::clone(&self.image_cache);
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Ok(sec) = book_bg.get_section(next_sec) {
+                            let inlined =
+                                inline_svg_images(&sec.processed_html, &book_bg, &sec.full_path);
+                            let sanitized = ebook_rs::sanitize_xhtml(
+                                &inlined,
+                                &ebook_rs::SanitizeOptions::default(),
+                            );
+                            let dom = ebook_rs::EbookDomTree::parse(&sanitized);
+                            // Pre-decode any data-URI images in the next section
+                            fn warm_imgs(nodes: &[ebook_rs::DomNode], cache: &ImageCache) {
+                                for n in nodes {
+                                    if let ebook_rs::DomNode::Element {
+                                        tag_name,
+                                        attributes,
+                                        children,
+                                    } = n
+                                    {
+                                        if tag_name.eq_ignore_ascii_case("img")
+                                            && let Some(src) = attributes.get("src")
+                                        {
+                                            let _ =
+                                                crate::renderer::decode_data_uri_image(src, cache);
+                                        }
+                                        warm_imgs(children, cache);
+                                    }
+                                }
+                            }
+                            warm_imgs(&dom.root_nodes, &img_cache_bg);
+                            if let Ok(mut slot) = prewarm_slot.lock() {
+                                *slot = Some((next_sec, dom));
+                            }
+                        }
+                    })
+                    .detach();
+            }
             if self.two_page
                 && let Ok(sec2) = book.get_section(self.current + 1)
             {
                 let inlined2 = inline_svg_images(&sec2.processed_html, book, &sec2.full_path);
-                self.cached_dom2 =
-                    Some((self.current + 1, ebook_rs::EbookDomTree::parse(&inlined2)));
+                let sanitize_opts = ebook_rs::SanitizeOptions {
+                    remap_colors_for_theme: sanitize_theme_for(&self.theme),
+                    ..Default::default()
+                };
+                let sanitized2 = ebook_rs::sanitize_xhtml(&inlined2, &sanitize_opts);
+                let final_html2 = if self.bionic_reading {
+                    ebook_rs::transform_bionic_reading(&sanitized2)
+                } else {
+                    sanitized2
+                };
+                self.cached_dom2 = Some((
+                    self.current + 1,
+                    ebook_rs::EbookDomTree::parse(&final_html2),
+                ));
             }
             if !book.sections().is_empty() {
                 let total = book.sections().len();
@@ -912,6 +1122,23 @@ impl ReaderView {
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {
+        if self.paginated_mode {
+            let step = if self.two_page { 2 } else { 1 };
+            if self.rtl_mode {
+                if self.current_page >= step {
+                    self.current_page -= step;
+                    cx.notify();
+                } else {
+                    self.prev_section(cx);
+                }
+            } else if self.current_page + step < self.total_pages {
+                self.current_page += step;
+                cx.notify();
+            } else {
+                self.next_section(cx);
+            }
+            return;
+        }
         if self.rtl_mode {
             self.prev_section(cx);
         } else {
@@ -920,6 +1147,23 @@ impl ReaderView {
     }
 
     fn prev(&mut self, cx: &mut Context<Self>) {
+        if self.paginated_mode {
+            let step = if self.two_page { 2 } else { 1 };
+            if self.rtl_mode {
+                if self.current_page + step < self.total_pages {
+                    self.current_page += step;
+                    cx.notify();
+                } else {
+                    self.next_section(cx);
+                }
+            } else if self.current_page >= step {
+                self.current_page -= step;
+                cx.notify();
+            } else {
+                self.prev_section(cx);
+            }
+            return;
+        }
         if self.rtl_mode {
             self.next_section(cx);
         } else {
@@ -928,6 +1172,10 @@ impl ReaderView {
     }
 
     fn page_down(&mut self, cx: &mut Context<Self>) {
+        if self.paginated_mode {
+            self.next(cx);
+            return;
+        }
         let max_y: f32 = self.scroll_handle.max_offset().y.into();
         let cur_y: f32 = (-self.scroll_handle.offset().y).into();
         if max_y > 1.0 && cur_y < max_y - 8.0 {
@@ -942,6 +1190,10 @@ impl ReaderView {
     }
 
     fn page_up(&mut self, cx: &mut Context<Self>) {
+        if self.paginated_mode {
+            self.prev(cx);
+            return;
+        }
         let cur_y: f32 = (-self.scroll_handle.offset().y).into();
         if cur_y > 8.0 {
             let vh: f32 = self.scroll_handle.bounds().size.height.into();
@@ -1013,7 +1265,7 @@ impl ReaderView {
             self.search_results = if self.search_regex {
                 book.search_regex_limited(&q, Some(500)).unwrap_or_default()
             } else {
-                book.search_limited(&q, Some(500))
+                book.search_with_options(&q, self.search_case_sensitive, Some(500))
             };
             if let Some(r) = self.search_results.first() {
                 self.current = r.spine_index;
@@ -1097,6 +1349,18 @@ impl ReaderView {
         if word.is_empty() {
             return;
         }
+        let entries = self.dict_registry.lookup_all(word);
+        if !entries.is_empty() {
+            let formatted = entries
+                .iter()
+                .map(|e| format!("[{}] {}\n{}", e.source, e.headword, e.definition))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.dictionary_result = formatted;
+            self.sidebar_mode = SidebarMode::Dictionary;
+            cx.notify();
+            return;
+        }
         if let Some(sd) = &self.stardict
             && let Some(def) = sd.lookup(word)
         {
@@ -1145,6 +1409,15 @@ impl ReaderView {
             return;
         }
         let chars = quote.chars().count();
+        let anchor = self.selection_anchor.lock().ok().and_then(|g| g.clone());
+        let (block_index, char_range) = if let Some(a) = anchor {
+            (
+                Some(a.block_index),
+                Some((a.char_range.start, a.char_range.end)),
+            )
+        } else {
+            (None, None)
+        };
         self.push_annotation(
             Annotation {
                 section: self.current,
@@ -1153,6 +1426,9 @@ impl ReaderView {
                 kind: "highlight".into(),
                 created: Self::now_secs(),
                 color: self.highlight_color.clone(),
+                style: self.highlight_style.clone(),
+                block_index,
+                char_range,
             },
             cx,
         );
@@ -1176,6 +1452,9 @@ impl ReaderView {
                 kind: "note".into(),
                 created: Self::now_secs(),
                 color: self.highlight_color.clone(),
+                style: self.highlight_style.clone(),
+                block_index: None,
+                char_range: None,
             },
             cx,
         );
@@ -1183,6 +1462,9 @@ impl ReaderView {
 
     fn go_library(&mut self, cx: &mut Context<Self>) {
         self.stop_tts();
+        self.ade_pages.clear();
+        self.xray_modal = None;
+        self.footnote_popover = None;
         self.show_library = true;
         self.load_covers(cx);
         self.sync_state();
@@ -1227,9 +1509,9 @@ impl ReaderView {
             }
         });
         let sort_label = match self.library_sort {
-            0 => "Sort: Recent",
-            1 => "Sort: Title",
-            _ => "Sort: Path",
+            0 => "Recent",
+            1 => "Title",
+            _ => "Path",
         };
         let on_sort = cx.listener(|view, _ev, _w, cx| {
             view.library_sort = (view.library_sort + 1) % 3;
@@ -1237,27 +1519,35 @@ impl ReaderView {
         });
 
         let is_list_view = self.state.library_view_mode == "list";
-        let on_toggle_view = cx.listener(|view, _ev, _w, cx| {
-            view.state.library_view_mode = if view.state.library_view_mode == "list" {
-                "grid".into()
-            } else {
-                "list".into()
-            };
-            view.save_state();
-            cx.notify();
-        });
+        let is_dark = is_palette_dark(&self.theme, &palette);
 
-        let shelf_btn = |id: &str, label: &str, idx: usize, active: usize| {
-            let b = Button::new(id.to_string()).label(label.to_string());
-            let b = if active == idx {
-                b.primary()
-            } else {
-                b.ghost()
-            };
-            b.on_click(cx.listener(move |v, _, _, cx| {
-                v.library_shelf_filter = idx;
-                cx.notify();
-            }))
+        let total_books = self.state.recent.len();
+        let reading_count = self
+            .state
+            .recent
+            .iter()
+            .filter(|r| r.status != "finished" && r.status != "want")
+            .count();
+        let fav_count = self.state.recent.iter().filter(|r| r.favorite).count();
+        let finished_count = self
+            .state
+            .recent
+            .iter()
+            .filter(|r| r.status == "finished" || (r.total > 0 && r.section + 1 >= r.total))
+            .count();
+        let want_count = self
+            .state
+            .recent
+            .iter()
+            .filter(|r| r.status == "want")
+            .count();
+
+        let header_subtitle = if total_books == 0 {
+            "eBook Reader".to_string()
+        } else if total_books == 1 {
+            "1 book".to_string()
+        } else {
+            format!("{total_books} books")
         };
 
         let header =
@@ -1266,7 +1556,7 @@ impl ReaderView {
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .pb_2()
+                .pb_3()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
@@ -1274,7 +1564,7 @@ impl ReaderView {
                         .id("lib-about")
                         .cursor_pointer()
                         .items_center()
-                        .gap_2()
+                        .gap_2p5()
                         .on_click(cx.listener(|v, _, _, cx| v.show_about_modal(cx)))
                         .child(div().w(px(32.0)).h(px(32.0)).overflow_hidden().child(
                             TextView::html(
@@ -1286,10 +1576,19 @@ impl ReaderView {
                             ),
                         ))
                         .child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("eParna Library"),
+                            v_flex()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("eParna"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(header_subtitle),
+                                ),
                         ),
                 )
                 .child(
@@ -1297,69 +1596,102 @@ impl ReaderView {
                         .items_center()
                         .gap_2()
                         .child(
-                            Button::new("openlib")
-                                .primary()
-                                .label("Open file")
-                                .on_click(on_open),
+                            Button::new("lib-theme-toggle")
+                                .small()
+                                .ghost()
+                                .icon(if is_dark {
+                                    IconName::Sun
+                                } else {
+                                    IconName::Moon
+                                })
+                                .tooltip(if is_dark {
+                                    "Switch to Light theme"
+                                } else {
+                                    "Switch to Dark theme"
+                                })
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.set_theme(if is_dark { "Light" } else { "Dark" }, cx);
+                                })),
                         )
                         .child(
                             Button::new("scanlib")
+                                .small()
                                 .outline()
-                                .label("Scan folder")
+                                .icon(IconName::FolderOpen)
+                                .label("Scan folder\u{2026}")
                                 .on_click(on_scan),
                         )
                         .child(
-                            Button::new("sortlib")
-                                .ghost()
-                                .label(sort_label)
-                                .on_click(on_sort),
-                        )
-                        .child(
-                            Button::new("viewmode")
-                                .ghost()
-                                .label(if is_list_view {
-                                    "View: List"
-                                } else {
-                                    "View: Grid"
-                                })
-                                .on_click(on_toggle_view),
+                            Button::new("openlib")
+                                .small()
+                                .primary()
+                                .icon(IconName::BookOpen)
+                                .label("Open file\u{2026}")
+                                .on_click(on_open),
                         ),
                 );
 
-        let shelves = h_flex()
-            .gap_2()
+        let shelf_tabs = TabBar::new("lib-shelves")
+            .segmented()
+            .small()
+            .selected_index(self.library_shelf_filter)
+            .on_click(cx.listener(|v, &idx, _, cx| {
+                v.library_shelf_filter = idx;
+                cx.notify();
+            }))
+            .child(Tab::new().label(format!("All ({total_books})")))
+            .child(Tab::new().label(format!("Reading ({reading_count})")))
+            .child(Tab::new().label(format!("Favorites ({fav_count})")))
+            .child(Tab::new().label(format!("Finished ({finished_count})")))
+            .child(Tab::new().label(format!("Want ({want_count})")));
+
+        let view_mode_tabs = TabBar::new("lib-view-mode")
+            .segmented()
+            .small()
+            .selected_index(if is_list_view { 1 } else { 0 })
+            .on_click(cx.listener(|v, &idx, _, cx| {
+                v.state.library_view_mode = if idx == 1 {
+                    "list".into()
+                } else {
+                    "grid".into()
+                };
+                v.save_state();
+                cx.notify();
+            }))
+            .child(
+                Tab::new()
+                    .icon(IconName::LayoutDashboard)
+                    .aria_label("Grid view"),
+            )
+            .child(Tab::new().icon(IconName::Menu).aria_label("List view"));
+
+        let toolbar = h_flex()
+            .w_full()
+            .justify_between()
             .items_center()
+            .gap_3()
             .flex_wrap()
-            .child(shelf_btn("shelf_all", "All", 0, self.library_shelf_filter))
-            .child(shelf_btn(
-                "shelf_reading",
-                "Reading",
-                1,
-                self.library_shelf_filter,
-            ))
-            .child(shelf_btn(
-                "shelf_fav",
-                "Favorites",
-                2,
-                self.library_shelf_filter,
-            ))
-            .child(shelf_btn(
-                "shelf_fin",
-                "Finished",
-                3,
-                self.library_shelf_filter,
-            ))
-            .child(shelf_btn(
-                "shelf_want",
-                "Want to Read",
-                4,
-                self.library_shelf_filter,
-            ));
+            .child(shelf_tabs)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Input::new(&self.library_search_input).small().w(px(220.0)))
+                    .child(
+                        Button::new("sortlib")
+                            .small()
+                            .ghost()
+                            .icon(IconName::SortAscending)
+                            .label(sort_label)
+                            .tooltip("Cycle sort order")
+                            .on_click(on_sort),
+                    )
+                    .child(view_mode_tabs),
+            );
 
         let mut scroll_body = v_flex().w_full().gap_4().pb_6();
-        scroll_body = scroll_body
-            .child(shelves)
-            .child(Input::new(&self.library_search_input));
+        scroll_body = scroll_body.child(toolbar);
+
         let q = self.library_search_input.read(cx).value().to_lowercase();
         let mut recent = self.state.recent.clone();
         match self.library_sort {
@@ -1373,7 +1705,7 @@ impl ReaderView {
             .filter(|r| r.total > 0 && r.section > 0 && r.section + 1 < r.total)
             .collect();
         in_progress.sort_by_key(|r| std::cmp::Reverse(r.opened.clone()));
-        if !in_progress.is_empty() {
+        if !in_progress.is_empty() && q.is_empty() && self.library_shelf_filter == 0 {
             scroll_body = scroll_body.child(section_heading("Continue reading"));
             let mut row = h_flex().gap_3().flex_wrap();
             for (i, r) in in_progress.iter().take(4).enumerate() {
@@ -1406,18 +1738,26 @@ impl ReaderView {
                     palette,
                     on_open_card,
                     h_flex()
-                        .gap_1()
+                        .w_full()
+                        .justify_between()
                         .items_center()
                         .child(
                             Button::new(format!("{id}-open"))
+                                .small()
                                 .outline()
+                                .icon(IconName::BookOpen)
                                 .label("Resume")
                                 .on_click(on_open_book),
                         )
                         .child(
                             Button::new(format!("{id}-fav"))
+                                .xsmall()
                                 .ghost()
-                                .label(star_label(r.favorite))
+                                .icon(if r.favorite {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                })
                                 .tooltip("Toggle favorite")
                                 .on_click(on_fav),
                         )
@@ -1427,7 +1767,16 @@ impl ReaderView {
             scroll_body = scroll_body.child(row);
         }
 
-        scroll_body = scroll_body.child(section_heading(&format!("All books ({})", recent.len())));
+        if !recent.is_empty() {
+            let shelf_title = match self.library_shelf_filter {
+                1 => "Reading",
+                2 => "Favorites",
+                3 => "Finished",
+                4 => "Want to read",
+                _ => "Library",
+            };
+            scroll_body = scroll_body.child(section_heading(shelf_title));
+        }
 
         let mut shown = 0usize;
         if is_list_view {
@@ -1486,12 +1835,17 @@ impl ReaderView {
                         view.open_file(PathBuf::from(p.clone()), window, cx);
                     })
                 };
+                let fmt_label = if r.format.is_empty() {
+                    "EBOOK".to_string()
+                } else {
+                    r.format.to_uppercase()
+                };
                 list_col = list_col.child(
                     h_flex()
                         .w_full()
-                        .p_2()
+                        .p_2p5()
                         .gap_3()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(palette.surface)
                         .border_1()
                         .border_color(palette.border)
@@ -1501,6 +1855,7 @@ impl ReaderView {
                             h_flex()
                                 .id(format!("{id}-row"))
                                 .flex_1()
+                                .min_w_0()
                                 .gap_3()
                                 .items_center()
                                 .on_click(on_open_row)
@@ -1510,21 +1865,23 @@ impl ReaderView {
                                     &book_title(r),
                                     &r.format,
                                     palette,
-                                    38.0,
-                                    52.0,
+                                    40.0,
+                                    56.0,
                                 ))
                                 .child(
                                     v_flex()
                                         .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
                                         .child(
                                             div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(book_title(r)),
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(truncate(&book_title(r), 64)),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(12.0))
+                                                .text_xs()
                                                 .text_color(palette.muted)
                                                 .child(book_subtitle(r)),
                                         )
@@ -1540,15 +1897,23 @@ impl ReaderView {
                                         ),
                                 ),
                         )
+                        .child(Tag::secondary().xsmall().child(fmt_label))
                         .child(
-                            v_flex()
-                                .w(px(120.0))
-                                .child(Progress::new(format!("{id}-p")).value(pct))
+                            h_flex()
+                                .w(px(128.0))
+                                .gap_2()
+                                .items_center()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .child(Progress::new(format!("{id}-p")).value(pct)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(32.0))
                                         .text_size(px(11.0))
                                         .text_color(palette.muted)
-                                        .text_align(TextAlign::Center)
+                                        .text_align(TextAlign::Right)
                                         .child(format!("{pct:.0}%")),
                                 ),
                         )
@@ -1558,12 +1923,14 @@ impl ReaderView {
                                 .items_center()
                                 .child(
                                     Button::new(format!("{id}-open"))
+                                        .small()
                                         .outline()
                                         .label("Read")
                                         .on_click(on_open_book),
                                 )
                                 .child(
                                     Button::new(format!("{id}-st"))
+                                        .xsmall()
                                         .ghost()
                                         .label(status_badge)
                                         .tooltip("Cycle reading status")
@@ -1571,15 +1938,21 @@ impl ReaderView {
                                 )
                                 .child(
                                     Button::new(format!("{id}-fav"))
+                                        .xsmall()
                                         .ghost()
-                                        .label(star_label(r.favorite))
+                                        .icon(if r.favorite {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        })
                                         .tooltip("Toggle favorite")
                                         .on_click(on_fav),
                                 )
                                 .child(
                                     Button::new(format!("{id}-rm"))
+                                        .xsmall()
                                         .ghost()
-                                        .label("\u{2715}")
+                                        .icon(IconName::Close)
                                         .tooltip("Remove from library")
                                         .on_click(on_remove),
                                 ),
@@ -1645,6 +2018,7 @@ impl ReaderView {
                 };
                 let mut left_footer = h_flex().gap_1().items_center().child(
                     Button::new(format!("{id}-st"))
+                        .xsmall()
                         .ghost()
                         .label(status_badge)
                         .tooltip(if is_missing {
@@ -1658,8 +2032,9 @@ impl ReaderView {
                     let old_p = r.path.clone();
                     left_footer = left_footer.child(
                         Button::new(format!("{id}-loc"))
+                            .xsmall()
                             .ghost()
-                            .label("Locate…")
+                            .label("Locate\u{2026}")
                             .tooltip("Relink moved ebook file")
                             .on_click(cx.listener(move |view, _ev, window, cx| {
                                 if let Some(new_path) = pick_ebook_file() {
@@ -1696,19 +2071,25 @@ impl ReaderView {
                         .child(left_footer)
                         .child(
                             h_flex()
-                                .gap_1()
+                                .gap_0p5()
                                 .items_center()
                                 .child(
                                     Button::new(format!("{id}-fav"))
+                                        .xsmall()
                                         .ghost()
-                                        .label(star_label(r.favorite))
+                                        .icon(if r.favorite {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        })
                                         .tooltip("Toggle favorite")
                                         .on_click(on_fav),
                                 )
                                 .child(
                                     Button::new(format!("{id}-rm"))
+                                        .xsmall()
                                         .ghost()
-                                        .label("\u{2715}")
+                                        .icon(IconName::Close)
                                         .tooltip("Remove from library")
                                         .on_click(on_remove),
                                 ),
@@ -1722,26 +2103,6 @@ impl ReaderView {
         }
 
         if shown == 0 {
-            let empty_msg = if self.state.recent.is_empty() {
-                "Your library is empty. Open a book file or scan a folder to build your shelf."
-            } else {
-                "No books match the current shelf or search filter."
-            };
-            let mut empty_card = v_flex()
-                .w_full()
-                .p_6()
-                .gap_3()
-                .items_center()
-                .rounded_md()
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .text_color(palette.muted)
-                        .child(empty_msg),
-                );
             if self.state.recent.is_empty() {
                 let on_open_empty = cx.listener(|view, _ev, window, cx| {
                     if let Some(path) = pick_ebook_file() {
@@ -1753,109 +2114,220 @@ impl ReaderView {
                         view.scan_folder(folder, window, cx);
                     }
                 });
-                empty_card = empty_card.child(
-                    h_flex()
-                        .gap_2()
+                scroll_body = scroll_body.child(
+                    v_flex()
+                        .w_full()
+                        .p_8()
+                        .gap_3()
+                        .items_center()
+                        .rounded_lg()
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
                         .child(
-                            Button::new("empty-open")
-                                .primary()
-                                .label("Open file")
-                                .on_click(on_open_empty),
+                            div()
+                                .p_3()
+                                .rounded_full()
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    Icon::new(IconName::BookOpen)
+                                        .large()
+                                        .text_color(palette.muted),
+                                ),
                         )
                         .child(
-                            Button::new("empty-scan")
-                                .outline()
-                                .label("Scan folder")
-                                .on_click(on_scan_empty),
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Your library is empty"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted)
+                                .text_align(TextAlign::Center)
+                                .child("Open an eBook, scan a folder, or drag and drop files anywhere in this window."),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .text_align(TextAlign::Center)
+                                .child("Supports EPUB, KEPUB, PDF, MOBI, AZW3, KFX, FB2, DOCX, CBZ, Markdown, and 20+ more"),
+                        )
+                        .child(
+                            h_flex()
+                                .pt_1()
+                                .gap_2()
+                                .child(
+                                    Button::new("empty-open")
+                                        .primary()
+                                        .icon(IconName::BookOpen)
+                                        .label("Open file\u{2026}")
+                                        .on_click(on_open_empty),
+                                )
+                                .child(
+                                    Button::new("empty-scan")
+                                        .outline()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Scan folder\u{2026}")
+                                        .on_click(on_scan_empty),
+                                ),
                         ),
                 );
+            } else {
+                scroll_body = scroll_body.child(empty_state(
+                    IconName::Inbox,
+                    "No matching books",
+                    "Try a different shelf or clear your search filter.",
+                    palette,
+                ));
             }
-            scroll_body = scroll_body.child(empty_card);
         }
 
-        // OPDS Catalog
-        scroll_body = scroll_body.child(section_heading("OPDS catalog"));
-        scroll_body = scroll_body.child(Input::new(&self.opds_url_input));
-        let on_fetch = cx.listener(|view, _ev, _w, cx| {
-            let url = view.opds_url_input.read(cx).value().to_string();
-            if url.trim().is_empty() {
-                return;
-            }
-            view.opds_status = "Fetching OPDS catalog...".into();
-            cx.notify();
-            let bg = cx.background_executor().clone();
-            cx.spawn(async move |view, cx| {
-                let res = bg.spawn(async move { fetch_opds_feed(&url) }).await;
-                let _ = view.update(cx, |view, cx| {
-                    view.opds_status = res.0;
-                    view.opds_entries = res.1;
-                    cx.notify();
-                });
-            })
-            .detach();
-        });
+        // Collapsible OPDS Online Catalogs
+        let mut opds_card = v_flex()
+            .w_full()
+            .rounded_lg()
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Globe).small().text_color(palette.muted))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("OPDS Online Catalogs"),
+                            ),
+                    )
+                    .child(
+                        Button::new("opds-toggle")
+                            .xsmall()
+                            .ghost()
+                            .icon(if self.opds_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(if self.opds_expanded { "Hide" } else { "Show" })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.opds_expanded = !v.opds_expanded;
+                                cx.notify();
+                            })),
+                    ),
+            );
 
-        scroll_body = scroll_body.child(Button::new("fetchopds").label("Fetch").on_click(on_fetch));
-        scroll_body = scroll_body.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(palette.muted)
-                .child(self.opds_status.clone()),
-        );
-        for (title, href) in self.opds_entries.clone() {
-            let href2 = href.clone();
-            let title_name = title.clone();
-            let on_open_entry = cx.listener(move |view, _ev, window, cx| {
-                if href2.is_empty() {
+        if self.opds_expanded {
+            let on_fetch = cx.listener(|view, _ev, _w, cx| {
+                let url = view.opds_url_input.read(cx).value().to_string();
+                if url.trim().is_empty() {
                     return;
                 }
-                let href = href2.clone();
-                let title = title_name.clone();
-                view.opds_status = format!("Downloading '{}'...", title);
+                view.opds_status = "Fetching OPDS catalog...".into();
                 cx.notify();
-                let clean_title = title
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                    .collect::<String>();
                 let bg = cx.background_executor().clone();
-                cx.spawn_in(window, async move |view, cx| {
-                    let dl_res = bg
-                        .spawn(async move {
-                            let bytes = download_opds_book(&href)?;
-                            let hash = simple_hash(&href);
-                            let tmp =
-                                std::env::temp_dir().join(format!("{clean_title}_{hash}.epub"));
-                            std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-                            Ok::<PathBuf, String>(tmp)
-                        })
-                        .await;
-                    match dl_res {
-                        Ok(tmp) => {
-                            let _ = view.update_in(cx, |view, window, cx| {
-                                view.opds_status = format!("Opened '{}'", title);
-                                view.open_file(tmp, window, cx);
-                                cx.notify();
-                            });
-                        }
-                        Err(e) => {
-                            let _ = view.update(cx, |view, cx| {
-                                view.opds_status = format!("Download failed: {e}");
-                                cx.notify();
-                            });
-                        }
-                    }
+                cx.spawn(async move |view, cx| {
+                    let res = bg.spawn(async move { fetch_opds_feed(&url) }).await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.opds_status = res.0;
+                        view.opds_entries = res.1;
+                        cx.notify();
+                    });
                 })
                 .detach();
             });
-            scroll_body = scroll_body.child(
-                Button::new(format!("opds{}", title))
-                    .ghost()
-                    .label(title)
-                    .on_click(on_open_entry),
+            opds_card = opds_card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Input::new(&self.opds_url_input).small().flex_1())
+                    .child(
+                        Button::new("fetchopds")
+                            .small()
+                            .outline()
+                            .label("Fetch")
+                            .on_click(on_fetch),
+                    ),
             );
+            if !self.opds_status.is_empty() {
+                opds_card = opds_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(self.opds_status.clone()),
+                );
+            }
+            for (title, href) in self.opds_entries.clone() {
+                let href2 = href.clone();
+                let title_name = title.clone();
+                let on_open_entry = cx.listener(move |view, _ev, window, cx| {
+                    if href2.is_empty() {
+                        return;
+                    }
+                    let href = href2.clone();
+                    let title = title_name.clone();
+                    view.opds_status = format!("Downloading '{}'...", title);
+                    cx.notify();
+                    let clean_title = title
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                        .collect::<String>();
+                    let bg = cx.background_executor().clone();
+                    cx.spawn_in(window, async move |view, cx| {
+                        let dl_res = bg
+                            .spawn(async move {
+                                let bytes = download_opds_book(&href)?;
+                                let hash = simple_hash(&href);
+                                let tmp =
+                                    std::env::temp_dir().join(format!("{clean_title}_{hash}.epub"));
+                                std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+                                Ok::<PathBuf, String>(tmp)
+                            })
+                            .await;
+                        match dl_res {
+                            Ok(tmp) => {
+                                let _ = view.update_in(cx, |view, window, cx| {
+                                    view.opds_status = format!("Opened '{}'", title);
+                                    view.open_file(tmp, window, cx);
+                                    cx.notify();
+                                });
+                            }
+                            Err(e) => {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.opds_status = format!("Download failed: {e}");
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                });
+                opds_card = opds_card.child(
+                    Button::new(format!("opds{}", title))
+                        .small()
+                        .ghost()
+                        .icon(IconName::BookOpen)
+                        .label(title)
+                        .on_click(on_open_entry),
+                );
+            }
         }
+        scroll_body = scroll_body.child(opds_card);
 
-        v_flex()
+        let mut root = v_flex()
             .relative()
             .size_full()
             .bg(palette.bg)
@@ -1872,9 +2344,35 @@ impl ReaderView {
                     .flex_1()
                     .overflow_y_scrollbar()
                     .child(scroll_body),
-            )
-            .children(self.render_modal_overlay(palette, cx))
-            .into_any_element()
+            );
+
+        if let Some(ov) = self.render_modal_overlay(palette, cx) {
+            root = root.child(ov);
+        }
+
+        if let Some(busy) = &self.busy_message {
+            root = root.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .absolute()
+                    .bottom(px(20.0))
+                    .right(px(20.0))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_md()
+                    .text_xs()
+                    .text_color(palette.fg)
+                    .child(Spinner::new().small())
+                    .child(busy.clone()),
+            );
+        }
+
+        root.into_any_element()
     }
 
     fn remove_recent(&mut self, path: String, cx: &mut Context<Self>) {
@@ -1929,33 +2427,27 @@ impl ReaderView {
         if let Some(frag) = frag
             && let Some(book) = &self.book
         {
-            let mut found: Option<ebook_rs::footnote::Footnote> = None;
-            if let Ok(sec) = book.get_section(self.current) {
-                found = sec
-                    .extract_footnotes()
-                    .into_iter()
-                    .find(|f| f.target_id == frag || f.id == frag || f.href.ends_with(frag));
-            }
+            let mut found = book
+                .footnotes_for_section(self.current)
+                .into_iter()
+                .find(|f| f.target_id == frag || f.id == frag || f.href.ends_with(frag));
             if found.is_none()
                 && !path_part.is_empty()
                 && let Ok(sec) = book.get_section_by_href(path_part)
-                && let Ok(sec) = book.get_section(sec.index)
             {
-                found = sec
-                    .extract_footnotes()
+                found = book
+                    .footnotes_for_section(sec.index)
                     .into_iter()
                     .find(|f| f.target_id == frag || f.id == frag);
             }
             if let Some(f) = found {
-                self.modal = Some(Modal {
-                    title: format!("Footnote {}", f.label),
-                    body: if f.plain_text.trim().is_empty() {
-                        f.html_content.clone()
-                    } else {
-                        f.plain_text.clone()
-                    },
-                    image: None,
-                });
+                let body = if f.plain_text.trim().is_empty() {
+                    f.html_content.clone()
+                } else {
+                    f.plain_text.clone()
+                };
+                let pos = self.last_link_pos.lock().ok().and_then(|g| *g);
+                self.footnote_popover = Some((format!("Footnote {}", f.label), body, pos));
                 cx.notify();
                 return;
             }
@@ -1998,7 +2490,7 @@ impl ReaderView {
     }
 
     fn validation_body(&self) -> Option<String> {
-        self.book.as_ref().map(format_validation)
+        self.book.as_deref().map(format_validation)
     }
 
     fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -2036,6 +2528,7 @@ impl ReaderView {
             let _ = engine.stop();
         }
         self.tts_speaking = false;
+        self.tts_active_snippet = None;
     }
 
     fn apply_tts_rate(engine: &mut tts::Tts, mult: f32) {
@@ -2084,11 +2577,18 @@ impl ReaderView {
         }
         if let Some(engine) = &mut self.tts_engine {
             Self::apply_tts_rate(engine, self.tts_rate);
+            let snippet = text
+                .split(['.', '!', '?', '\n'])
+                .map(str::trim)
+                .find(|s| s.len() >= 4)
+                .map(|s| s.chars().take(120).collect::<String>());
             if let Err(e) = engine.speak(text, true) {
                 self.tts_speaking = false;
+                self.tts_active_snippet = None;
                 notify_simple(window, cx, "TTS Error", format!("{e}"));
             } else {
                 self.tts_speaking = true;
+                self.tts_active_snippet = snippet;
             }
         }
         cx.notify();
@@ -2246,6 +2746,9 @@ Sidebars & Panels:
         } else {
             self.cached_dom2 = None;
         }
+        self.prepared_render_cache
+            .borrow_mut()
+            .remove(&(self.current + 1));
         self.sync_state();
         cx.notify();
     }
@@ -2259,6 +2762,9 @@ Sidebars & Panels:
         self.theme = d.theme;
         self.dark = d.dark;
         self.two_page = d.two_page;
+        self.bionic_reading = d.bionic_reading;
+        self.paginated_mode = d.paginated_mode;
+        self.hyphenation = d.hyphenation;
         self.sync_state();
         self.load_current(cx);
         cx.notify();
@@ -2288,7 +2794,7 @@ Sidebars & Panels:
             return;
         };
         self.export_modal = false;
-        let book_clone = book.clone();
+        let book_clone = std::sync::Arc::clone(book);
         let label_s = label.to_string();
         self.busy_message = Some(format!("Exporting {label_s}…"));
         cx.notify();
@@ -2356,7 +2862,7 @@ Sidebars & Panels:
         let Some(path) = chosen else {
             return;
         };
-        let book_clone = book.clone();
+        let book_clone = std::sync::Arc::clone(book);
         self.busy_message = Some("Exporting book…".into());
         cx.notify();
         let bg = cx.background_executor().clone();
@@ -2398,7 +2904,7 @@ Sidebars & Panels:
         let Some(path) = chosen else {
             return;
         };
-        let book_clone = book.clone();
+        let book_clone = std::sync::Arc::clone(book);
         self.busy_message = Some("Optimizing EPUB 3…".into());
         cx.notify();
         let bg = cx.background_executor().clone();
@@ -2436,7 +2942,7 @@ Sidebars & Panels:
     }
 
     fn citations_body(&self) -> Option<String> {
-        self.book.as_ref().map(format_citations)
+        self.book.as_deref().map(format_citations)
     }
 
     fn annotations_to_markdown(&self, title: &str, author: &str) -> String {
@@ -2635,8 +3141,9 @@ Sidebars & Panels:
                                 )
                                 .child(
                                     Button::new("modal-x")
+                                        .xsmall()
                                         .ghost()
-                                        .label("\u{2715}")
+                                        .icon(IconName::Close)
                                         .tooltip("Close (Esc)")
                                         .on_click(cx.listener(|v, _, _, cx| v.close_modal(cx))),
                                 ),
@@ -2758,19 +3265,12 @@ impl Render for ReaderView {
             self.cached_progress
         };
 
-        let status = if let Some(b) = &self.book {
-            let m = b.metadata();
-            let mut parts = vec![m.title.clone()];
-            if !m.creators.is_empty() {
-                parts.push(m.creators.join(", "));
-            }
-            parts.push(format!(
-                "{}/{} sections",
-                self.current + 1,
-                b.sections().len()
-            ));
+        let mut status_left_parts: Vec<String> = Vec::new();
+        let mut status_time_parts: Vec<String> = Vec::new();
+        if let Some(b) = &self.book {
+            status_left_parts.push(format!("Sec {}/{}", self.current + 1, b.sections().len()));
             if self.rtl_mode {
-                parts.push("RTL flow".into());
+                status_left_parts.push("RTL".into());
             }
             if let Some(page) = self
                 .cached_book_progress
@@ -2778,12 +3278,20 @@ impl Render for ReaderView {
                 .and_then(|bp| bp.page_label.as_deref())
                 .map(|p| format!("p. {p}"))
                 .or_else(|| current_page_label(b, self.current))
+                .or_else(|| {
+                    if self.ade_pages.is_empty() {
+                        None
+                    } else {
+                        ebook_rs::Locations::ade_page_for_position(&self.ade_pages, self.current, 0)
+                            .map(|p| format!("p. {p}/{}", self.ade_pages.len()))
+                    }
+                })
             {
-                parts.push(page);
+                status_left_parts.push(page);
             }
             if let Some(bp) = &self.cached_book_progress {
                 if bp.total_locations > 0 {
-                    parts.push(format!("Loc {}/{}", bp.location, bp.total_locations));
+                    status_left_parts.push(format!("Loc {}/{}", bp.location, bp.total_locations));
                 }
                 let sec_words = self.cached_word_count;
                 if sec_words > 0 {
@@ -2791,20 +3299,20 @@ impl Render for ReaderView {
                     let ch_mins = (bp.chapter_time_left_minutes * (1.0 - scroll_frac))
                         .ceil()
                         .max(1.0) as usize;
-                    parts.push(format!("{rem_words} words (~{ch_mins}m left in ch.)"));
+                    status_time_parts.push(format!("{rem_words} words · ~{ch_mins}m left in ch."));
                 }
                 let book_mins = (bp.book_time_left_minutes
                     - bp.chapter_time_left_minutes * scroll_frac)
                     .max(0.0)
                     .round() as usize;
                 if book_mins >= 60 {
-                    parts.push(format!(
+                    status_time_parts.push(format!(
                         "~{}h {}m left in book",
                         book_mins / 60,
                         book_mins % 60
                     ));
                 } else if book_mins > 0 {
-                    parts.push(format!("~{book_mins}m left in book"));
+                    status_time_parts.push(format!("~{book_mins}m left in book"));
                 }
             } else {
                 let wpm = (self.state.wpm.max(100) as f32).max(100.0);
@@ -2812,7 +3320,7 @@ impl Render for ReaderView {
                 if sec_words > 0 {
                     let rem_words = ((1.0 - scroll_frac) * sec_words as f32).round() as usize;
                     let sec_mins = ((rem_words as f32 / wpm).ceil() as usize).max(1);
-                    parts.push(format!("{rem_words} words (~{sec_mins}m left in ch.)"));
+                    status_time_parts.push(format!("{rem_words} words · ~{sec_mins}m left in ch."));
                 }
                 let total_sections = b.sections().len();
                 if total_sections > self.current + 1 && sec_words > 0 {
@@ -2820,21 +3328,25 @@ impl Render for ReaderView {
                     let rem_mins =
                         (((rem_sec * sec_words.max(180)) as f32 / wpm).round() as usize).max(1);
                     if rem_mins >= 60 {
-                        parts.push(format!("~{}h {}m in book", rem_mins / 60, rem_mins % 60));
+                        status_time_parts.push(format!(
+                            "~{}h {}m in book",
+                            rem_mins / 60,
+                            rem_mins % 60
+                        ));
                     } else {
-                        parts.push(format!("~{rem_mins}m in book"));
+                        status_time_parts.push(format!("~{rem_mins}m in book"));
                     }
                 }
             }
-            parts.push(format!("{live_progress:.1}%"));
             let mins = self.reading_start.elapsed().as_secs() / 60;
             if mins > 0 {
-                parts.push(format!("{mins} min session"));
+                status_time_parts.push(format!("{mins}m session"));
             }
-            parts.join("  ·  ")
         } else {
-            "No book".into()
-        };
+            status_left_parts.push("No book open".into());
+        }
+        let status_left = status_left_parts.join("  ·  ");
+        let status_center = status_time_parts.join("  ·  ");
         let font_size = self.font_size;
         let margin = self.margin;
         let max_width = self.max_width;
@@ -2845,11 +3357,6 @@ impl Render for ReaderView {
             self.cached_constrained_html = constrain_images(&self.html, column_px);
         }
         let html = self.cached_constrained_html.clone();
-        let pos = if let Some(b) = &self.book {
-            format!("{}/{}", self.current + 1, b.sections().len())
-        } else {
-            String::new()
-        };
         let progress = live_progress;
 
         let on_open = cx.listener(|view, _ev, window, cx| {
@@ -2890,21 +3397,36 @@ impl Render for ReaderView {
                     }
                     cx.notify();
                 });
-                let mut v = v_flex().gap_2().p_2();
-                v = v.child(Input::new(&self.toc_search_input));
+                let mut v = v_flex().gap_2p5().p_2p5();
                 v = v.child(
-                    Button::new("toc-find")
-                        .ghost()
-                        .label("Find")
-                        .on_click(on_toc_search),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Input::new(&self.toc_search_input).small().flex_1())
+                        .child(
+                            Button::new("toc-find")
+                                .small()
+                                .outline()
+                                .icon(IconName::Search)
+                                .tooltip("Search table of contents")
+                                .on_click(on_toc_search),
+                        ),
                 );
                 if !self.toc_matches.is_empty() {
-                    v = v.child(div().text_size(px(11.0)).child("Search matches:"));
+                    v = v.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.muted)
+                            .child("Search matches"),
+                    );
                     for (i, (label, breadcrumb, idx)) in self.toc_matches.iter().enumerate() {
                         let idx = *idx;
-                        let mut item = v_flex().gap_1().child(
+                        let mut item = v_flex().gap_0p5().child(
                             Button::new(format!("tm-{i}"))
+                                .small()
                                 .ghost()
+                                .justify_start()
                                 .label(label.clone())
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.current = idx;
@@ -2914,22 +3436,33 @@ impl Render for ReaderView {
                         );
                         if !breadcrumb.is_empty() {
                             item = item.child(
-                                div().text_size(px(10.0)).child(format!("in: {breadcrumb}")),
+                                div()
+                                    .pl_2()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.muted)
+                                    .child(format!("in: {breadcrumb}")),
                             );
                         }
                         v = v.child(item);
                     }
                 }
                 if let Some(state) = &self.toc_state {
-                    v = v.child(div().text_size(px(11.0)).child("Quick section:"));
+                    v = v.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.muted)
+                            .child("Quick section"),
+                    );
                     v = v.child(Select::new(state));
                 }
                 if !self.landmarks.is_empty() {
                     v = v.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.muted)
-                            .child("Landmarks:"),
+                            .child("Landmarks"),
                     );
                     let mut lm_list = v_flex().gap_1();
                     for (i, lm) in self.landmarks.iter().enumerate() {
@@ -2937,7 +3470,9 @@ impl Render for ReaderView {
                         let label = truncate(&lm.label, 30);
                         lm_list = lm_list.child(
                             Button::new(format!("lm_{i}"))
+                                .small()
                                 .ghost()
+                                .justify_start()
                                 .label(label)
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.jump(idx, cx);
@@ -2949,9 +3484,10 @@ impl Render for ReaderView {
                 if !self.toc_items.is_empty() {
                     v = v.child(
                         div()
-                            .text_size(px(11.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.muted)
-                            .child("Chapters:"),
+                            .child("Chapters"),
                     );
                     let active_toc_i = self
                         .active_toc_index
@@ -2963,7 +3499,7 @@ impl Render for ReaderView {
                                 .iter()
                                 .position(|item| item.section_index == self.current)
                         });
-                    let mut chapter_list = v_flex().gap_1();
+                    let mut chapter_list = v_flex().gap_0p5();
                     for (i, item) in self.toc_items.iter().enumerate() {
                         let idx = item.section_index;
                         let is_active = active_toc_i == Some(i);
@@ -2974,7 +3510,10 @@ impl Render for ReaderView {
                         } else {
                             truncate(&item.label, max_chars)
                         };
-                        let btn = Button::new(format!("toc_ch_{i}")).label(display_label);
+                        let btn = Button::new(format!("toc_ch_{i}"))
+                            .small()
+                            .justify_start()
+                            .label(display_label);
                         let btn = if is_active {
                             btn.outline()
                         } else {
@@ -2989,32 +3528,44 @@ impl Render for ReaderView {
                         ));
                     }
                     v = v.child(chapter_list);
+                } else if self.toc_matches.is_empty() && self.landmarks.is_empty() {
+                    v = v.child(empty_state(
+                        IconName::BookOpen,
+                        "No table of contents",
+                        "Use the quick section selector or arrow keys to navigate.",
+                        palette,
+                    ));
                 }
                 v
             }
             SidebarMode::Bookmarks => {
-                let mut v = v_flex().gap_2().p_2();
+                let mut v = v_flex().gap_2p5().p_2p5();
                 let is_bm = self.bookmarks.contains(&self.current);
                 v = v.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_size(px(14.0)).child("Bookmarks"))
-                        .child(
-                            Button::new("bm_toggle_sb")
-                                .ghost()
-                                .label(if is_bm { "− Remove" } else { "+ Add here" })
-                                .on_click(cx.listener(|view, _ev, window, cx| {
-                                    view.toggle_bookmark(window, cx)
-                                })),
+                    Button::new("bm_toggle_sb")
+                        .small()
+                        .outline()
+                        .icon(if is_bm {
+                            IconName::StarFill
+                        } else {
+                            IconName::Star
+                        })
+                        .label(if is_bm {
+                            "Remove current section"
+                        } else {
+                            "Bookmark current section"
+                        })
+                        .on_click(
+                            cx.listener(|view, _ev, window, cx| view.toggle_bookmark(window, cx)),
                         ),
                 );
                 if self.bookmarks.is_empty() {
-                    v = v.child(
-                        div()
-                            .text_size(px(12.0))
-                            .child("No bookmarks yet in this book."),
-                    );
+                    v = v.child(empty_state(
+                        IconName::Star,
+                        "No bookmarks yet",
+                        "Press Ctrl+B or click above to bookmark this section.",
+                        palette,
+                    ));
                 } else {
                     for &sec in &self.bookmarks {
                         let sec_idx = sec;
@@ -3045,7 +3596,11 @@ impl Render for ReaderView {
                                 .gap_1()
                                 .items_center()
                                 .child({
-                                    let btn = Button::new(format!("bmlink_{sec_idx}")).label(label);
+                                    let btn = Button::new(format!("bmlink_{sec_idx}"))
+                                        .small()
+                                        .flex_1()
+                                        .justify_start()
+                                        .label(label);
                                     let btn = if is_current {
                                         btn.outline()
                                     } else {
@@ -3057,8 +3612,10 @@ impl Render for ReaderView {
                                 })
                                 .child(
                                     Button::new(format!("bmdel_{sec_idx}"))
+                                        .xsmall()
                                         .ghost()
-                                        .label("\u{2715}")
+                                        .icon(IconName::Close)
+                                        .tooltip("Remove bookmark")
                                         .on_click(on_del_bm),
                                 ),
                         );
@@ -3067,8 +3624,8 @@ impl Render for ReaderView {
                 v
             }
             SidebarMode::Annotations => {
-                let mut v = v_flex().gap_2().p_2();
-                v = v.child(Input::new(&self.annotation_input));
+                let mut v = v_flex().gap_2p5().p_2p5();
+                v = v.child(Input::new(&self.annotation_input).small());
                 let on_copy_md =
                     cx.listener(|view, _ev, window, cx| view.copy_annotations_markdown(window, cx));
                 let on_export_file =
@@ -3081,34 +3638,40 @@ impl Render for ReaderView {
                         .flex_wrap()
                         .child(
                             Button::new("addnote")
+                                .small()
+                                .outline()
                                 .label("Add note")
                                 .on_click(on_add_note),
                         )
                         .child(
                             Button::new("copymd")
+                                .xsmall()
                                 .ghost()
-                                .label("Copy MD")
+                                .icon(IconName::Copy)
+                                .label("MD")
+                                .tooltip("Copy annotations as Markdown")
                                 .on_click(on_copy_md),
                         )
                         .child(
                             Button::new("exportmd")
+                                .xsmall()
                                 .ghost()
-                                .label("Export")
+                                .label("Export\u{2026}")
                                 .on_click(on_export_file),
                         )
                         .child(
                             Button::new("exportw3c")
+                                .xsmall()
                                 .ghost()
-                                .label("W3C JSON")
+                                .label("W3C")
+                                .tooltip("Export W3C Web Annotation JSON-LD")
                                 .on_click(on_export_w3c),
                         ),
                 );
-                let mut color_row = h_flex().gap_2().items_center().child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.muted)
-                        .child("Color:"),
-                );
+                let mut color_row = h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_xs().text_color(palette.muted).child("Color:"));
                 for color_name in ["yellow", "green", "blue", "pink", "purple"] {
                     let c = color_name.to_string();
                     let selected = self.highlight_color == color_name;
@@ -3124,70 +3687,159 @@ impl Render for ReaderView {
                     ));
                 }
                 v = v.child(color_row);
-                for (i, a) in self.annotations.iter().enumerate() {
-                    let sec = a.section;
-                    let summary = a.summary();
-                    let kind_badge = if a.is_highlight() { "H" } else { "N" };
-                    let on_remove = cx.listener(move |view, _ev, _w, cx| {
-                        view.annotations.remove(i);
-                        if let Some(path) = &view.book_path {
-                            let key = path.to_string_lossy().to_string();
-                            view.state.annotations.insert(key, view.annotations.clone());
-                            view.save_state();
-                        }
-                        view.load_current(cx);
-                        cx.notify();
-                    });
-                    v = v.child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(div().text_size(px(10.0)).child(format!("[{kind_badge}]")))
-                            .child(
-                                Button::new(format!("ann{}", i))
-                                    .ghost()
-                                    .label(format!("S{}: {}", sec + 1, summary))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.current = sec;
-                                        view.load_current(cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("delann{}", i))
-                                    .ghost()
-                                    .label("\u{2715}")
-                                    .on_click(on_remove),
-                            ),
-                    );
+                if self.annotations.is_empty() {
+                    v = v.child(empty_state(
+                        IconName::FileText,
+                        "No notes or highlights",
+                        "Select text in the book to highlight or add a note above.",
+                        palette,
+                    ));
+                } else {
+                    for (i, a) in self.annotations.iter().enumerate() {
+                        let sec = a.section;
+                        let summary = a.summary();
+                        let swatch = highlight_swatch_color(&a.color);
+                        let kind_label = if a.is_highlight() {
+                            "Highlight"
+                        } else {
+                            "Note"
+                        };
+                        let on_remove = cx.listener(move |view, _ev, _w, cx| {
+                            view.annotations.remove(i);
+                            if let Some(path) = &view.book_path {
+                                let key = path.to_string_lossy().to_string();
+                                view.state.annotations.insert(key, view.annotations.clone());
+                                view.save_state();
+                            }
+                            view.load_current(cx);
+                            cx.notify();
+                        });
+                        v = v.child(
+                            v_flex()
+                                .w_full()
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(8.0))
+                                                        .h(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(swatch),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.muted)
+                                                        .child(format!(
+                                                            "Sec {} · {kind_label}",
+                                                            sec + 1
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(format!("delann{}", i))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip("Remove")
+                                                .on_click(on_remove),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(format!("ann{}", i))
+                                        .small()
+                                        .ghost()
+                                        .justify_start()
+                                        .label(summary)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.current = sec;
+                                            view.load_current(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
                 }
                 v
             }
             SidebarMode::Search => {
-                let mut v = v_flex().gap_2().p_2();
-                v = v.child(Input::new(&self.search_input));
-                let regex_label = if self.search_regex {
-                    "Regex: on"
-                } else {
-                    "Regex: off"
-                };
+                let mut v = v_flex().gap_2p5().p_2p5();
+                v = v.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Input::new(&self.search_input).small().flex_1())
+                        .child(
+                            Button::new("dosearch")
+                                .small()
+                                .outline()
+                                .icon(IconName::Search)
+                                .on_click(on_search),
+                        ),
+                );
                 let on_toggle_regex = cx.listener(|view, _, _, cx| {
                     view.search_regex = !view.search_regex;
                     cx.notify();
                 });
+                let on_toggle_case = cx.listener(|view, _, _, cx| {
+                    view.search_case_sensitive = !view.search_case_sensitive;
+                    cx.notify();
+                });
                 let mut search_bar = h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_wrap()
-                    .child(Button::new("dosearch").label("Search").on_click(on_search))
-                    .child(
-                        Button::new("toggleregex")
-                            .ghost()
-                            .label(regex_label)
-                            .on_click(on_toggle_regex),
-                    );
+                    .items_center()
+                    .child({
+                        let b = Button::new("toggleregex")
+                            .xsmall()
+                            .label(if self.search_regex {
+                                "Regex: on"
+                            } else {
+                                "Regex: off"
+                            })
+                            .tooltip("Toggle regular expression search");
+                        if self.search_regex {
+                            b.outline()
+                        } else {
+                            b.ghost()
+                        }
+                        .on_click(on_toggle_regex)
+                    })
+                    .child({
+                        let b = Button::new("togglecase")
+                            .xsmall()
+                            .icon(IconName::CaseSensitive)
+                            .label(if self.search_case_sensitive {
+                                "Match case"
+                            } else {
+                                "Case"
+                            })
+                            .tooltip("Toggle case-sensitive search");
+                        if self.search_case_sensitive {
+                            b.outline()
+                        } else {
+                            b.ghost()
+                        }
+                        .on_click(on_toggle_case)
+                    });
                 if !self.search_results.is_empty() {
                     search_bar = search_bar.child(
                         Button::new("exportsearchjson")
+                            .xsmall()
                             .ghost()
                             .label("Export JSON")
                             .on_click(cx.listener(|view, _ev, window, cx| {
@@ -3196,27 +3848,42 @@ impl Render for ReaderView {
                     );
                 }
                 v = v.child(search_bar);
-                for (i, r) in self.search_results.iter().take(50).enumerate() {
-                    let sec = r.spine_index;
-                    let snippet = r.snippet.clone();
-                    v = v.child(
-                        Button::new(format!("sr{}", i))
-                            .ghost()
-                            .label(format!("Sec {}: {}", sec + 1, snippet))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.current = sec;
-                                view.load_current(cx);
-                                cx.notify();
-                            })),
-                    );
+                if self.search_results.is_empty() {
+                    v = v.child(empty_state(
+                        IconName::Search,
+                        "Search this book",
+                        "Enter a word or phrase above to jump straight to matching passages.",
+                        palette,
+                    ));
+                } else {
+                    for (i, r) in self.search_results.iter().take(50).enumerate() {
+                        let sec = r.spine_index;
+                        let snippet = r.snippet.clone();
+                        v = v.child(
+                            Button::new(format!("sr{}", i))
+                                .small()
+                                .ghost()
+                                .justify_start()
+                                .label(format!("Sec {}: {}", sec + 1, snippet))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.current = sec;
+                                    view.load_current(cx);
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
                 v
             }
             SidebarMode::Footnotes => {
-                let mut v = v_flex().gap_2().p_2();
-                v = v.child(div().text_size(px(14.0)).child("Footnotes"));
+                let mut v = v_flex().gap_2p5().p_2p5();
                 if self.cached_footnotes.is_empty() {
-                    v = v.child(div().text_size(px(12.0)).child("No footnotes in section."));
+                    v = v.child(empty_state(
+                        IconName::Info,
+                        "No footnotes in section",
+                        "Footnotes and cross-file endnotes in the active section appear here.",
+                        palette,
+                    ));
                 } else {
                     for (i, f) in self.cached_footnotes.iter().enumerate() {
                         let text = if f.plain_text.trim().is_empty() {
@@ -3228,7 +3895,9 @@ impl Render for ReaderView {
                         let label = f.label.clone();
                         v = v.child(
                             Button::new(format!("fn{}", i))
+                                .small()
                                 .ghost()
+                                .justify_start()
                                 .label(format!("{}: {}", label, text))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.show_modal(
@@ -3243,42 +3912,106 @@ impl Render for ReaderView {
                 v
             }
             SidebarMode::Dictionary => {
-                let mut v = v_flex().gap_2().p_2();
+                let mut v = v_flex().gap_2p5().p_2p5();
                 v = v.child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
+                        .justify_between()
                         .items_center()
-                        .child(div().text_size(px(14.0)).child(if self.stardict.is_some() {
-                            format!("Dict: {}", self.stardict_name)
-                        } else {
-                            "Dictionary".into()
-                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.muted)
+                                .child(
+                                    if !self.dict_registry.is_empty() || self.stardict.is_some() {
+                                        format!(
+                                            "Dict: {}",
+                                            if self.stardict_name.is_empty() {
+                                                "Loaded".to_string()
+                                            } else {
+                                                self.stardict_name.clone()
+                                            }
+                                        )
+                                    } else {
+                                        "Online + Offline Dict".into()
+                                    },
+                                ),
+                        )
                         .child(
                             Button::new("load_stardict")
-                                .ghost()
-                                .label("Load .ifo\u{2026}")
+                                .xsmall()
+                                .outline()
+                                .label("Load dict\u{2026}")
+                                .tooltip("Load StarDict (.ifo) or FreeDict TEI (.tei, .xml)")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("StarDict .ifo", &["ifo"])
+                                        .add_filter("Dictionaries", &["ifo", "tei", "xml"])
                                         .pick_file()
                                     {
-                                        match StarDict::load(&path) {
-                                            Ok(sd) => {
-                                                view.stardict_name = path
-                                                    .file_stem()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("stardict")
-                                                    .to_string();
-                                                view.stardict = Some(sd);
-                                                notify_simple(
-                                                    window,
-                                                    cx,
-                                                    "Dictionary loaded",
-                                                    format!("Loaded {}", view.stardict_name),
-                                                );
+                                        let ext = path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase();
+                                        let stem = path
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("dict")
+                                            .to_string();
+                                        if ext == "tei" || ext == "xml" {
+                                            match ebook_rs::FreeDictProvider::from_file(&path) {
+                                                Ok(provider) => {
+                                                    view.dict_registry.register(provider);
+                                                    view.stardict_name = stem.clone();
+                                                    notify_simple(
+                                                        window,
+                                                        cx,
+                                                        "Dictionary loaded",
+                                                        format!("Loaded FreeDict {stem}"),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    notify_simple(
+                                                        window,
+                                                        cx,
+                                                        "Dict load failed",
+                                                        e.to_string(),
+                                                    );
+                                                }
                                             }
-                                            Err(e) => {
-                                                notify_simple(window, cx, "Dict load failed", e);
+                                        } else if let Some(parent) = path.parent()
+                                            && let Ok(provider) =
+                                                ebook_rs::StarDictProvider::from_dir(parent, &stem)
+                                        {
+                                            view.dict_registry.register(provider);
+                                            view.stardict_name = stem.clone();
+                                            notify_simple(
+                                                window,
+                                                cx,
+                                                "Dictionary loaded",
+                                                format!("Loaded StarDict {stem}"),
+                                            );
+                                        } else {
+                                            match StarDict::load(&path) {
+                                                Ok(sd) => {
+                                                    view.stardict_name = stem;
+                                                    view.stardict = Some(sd);
+                                                    notify_simple(
+                                                        window,
+                                                        cx,
+                                                        "Dictionary loaded",
+                                                        format!("Loaded {}", view.stardict_name),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    notify_simple(
+                                                        window,
+                                                        cx,
+                                                        "Dict load failed",
+                                                        e,
+                                                    );
+                                                }
                                             }
                                         }
                                         cx.notify();
@@ -3286,7 +4019,7 @@ impl Render for ReaderView {
                                 })),
                         ),
                 );
-                v = v.child(Input::new(&self.dictionary_input));
+                v = v.child(Input::new(&self.dictionary_input).small());
                 let on_lookup = cx.listener(|view, _ev, _w, cx| {
                     let word = view.dictionary_input.read(cx).value().to_string();
                     view.lookup_word(&word, cx);
@@ -3303,19 +4036,14 @@ impl Render for ReaderView {
                     });
                     view.lookup_word(word.trim(), cx);
                 });
-                v = v.child(
-                    Button::new("lookup-sel")
-                        .ghost()
-                        .label("Lookup selection")
-                        .on_click(on_lookup_sel),
-                );
                 let on_wiki = cx.listener(|view, _ev, _w, cx| {
                     let word = view.dictionary_input.read(cx).value().to_string();
                     let word = word.trim().to_string();
                     if word.is_empty() {
                         return;
                     }
-                    view.dictionary_result = format!("Searching Wikipedia for “{}”...", word);
+                    view.dictionary_result =
+                        format!("Searching Wikipedia for \u{201c}{}\u{201d}...", word);
                     cx.notify();
                     let bg = cx.background_executor().clone();
                     cx.spawn(async move |view, cx| {
@@ -3335,7 +4063,7 @@ impl Render for ReaderView {
                     if text.is_empty() {
                         return;
                     }
-                    view.dictionary_result = format!("Translating “{}”...", text);
+                    view.dictionary_result = format!("Translating \u{201c}{}\u{201d}...", text);
                     cx.notify();
                     let bg = cx.background_executor().clone();
                     cx.spawn(async move |view, cx| {
@@ -3349,115 +4077,175 @@ impl Render for ReaderView {
                 });
                 v = v.child(
                     h_flex()
-                        .gap_2()
-                        .child(Button::new("lookup").label("Lookup").on_click(on_lookup))
-                        .child(Button::new("wiki").label("Wikipedia").on_click(on_wiki))
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(
+                            Button::new("lookup")
+                                .small()
+                                .outline()
+                                .label("Lookup")
+                                .on_click(on_lookup),
+                        )
+                        .child(
+                            Button::new("lookup-sel")
+                                .xsmall()
+                                .ghost()
+                                .label("From selection")
+                                .on_click(on_lookup_sel),
+                        )
+                        .child(
+                            Button::new("wiki")
+                                .xsmall()
+                                .ghost()
+                                .label("Wikipedia")
+                                .on_click(on_wiki),
+                        )
                         .child(
                             Button::new("translate")
+                                .xsmall()
+                                .ghost()
                                 .label("Translate")
                                 .on_click(on_translate),
                         ),
                 );
-                v = v.child(
-                    div()
-                        .text_size(px(12.0))
-                        .child(self.dictionary_result.clone()),
-                );
+                if self.dictionary_result.is_empty() {
+                    v = v.child(empty_state(
+                        IconName::Globe,
+                        "Look up any word",
+                        "Type a word or select text in the book to define, search Wikipedia, or translate.",
+                        palette,
+                    ));
+                } else {
+                    v = v.child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .child(self.dictionary_result.clone()),
+                    );
+                }
                 v
             }
         };
 
-        let sb_tab = |id: &str, label: &str, mode: SidebarMode, active: SidebarMode| {
-            let b = Button::new(id.to_string()).label(label.to_string());
-            let b = if active == mode {
-                b.outline()
-            } else {
-                b.ghost()
-            };
-            b.on_click(cx.listener(move |view, _, _, cx| {
-                view.sidebar_mode = mode;
-                cx.notify();
-            }))
+        let sb_selected_idx = match self.sidebar_mode {
+            SidebarMode::Contents => 0,
+            SidebarMode::Bookmarks => 1,
+            SidebarMode::Annotations => 2,
+            SidebarMode::Search => 3,
+            SidebarMode::Footnotes => 4,
+            SidebarMode::Dictionary => 5,
+        };
+        let sb_title = match self.sidebar_mode {
+            SidebarMode::Contents => format!("Contents · {}", self.toc_items.len()),
+            SidebarMode::Bookmarks => format!("Bookmarks · {}", self.bookmarks.len()),
+            SidebarMode::Annotations => format!("Notes · {}", self.annotations.len()),
+            SidebarMode::Search => {
+                if self.search_results.is_empty() {
+                    "Search".to_string()
+                } else {
+                    format!("Search · {}", self.search_results.len())
+                }
+            }
+            SidebarMode::Footnotes => format!("Footnotes · {}", self.cached_footnotes.len()),
+            SidebarMode::Dictionary => "Dictionary".to_string(),
         };
 
-        let sidebar_buttons = h_flex()
-            .gap_1()
-            .p_2()
-            .flex_wrap()
-            .items_center()
+        let sidebar_tabs = TabBar::new("sidebar-tabs")
+            .segmented()
+            .small()
+            .w_full()
+            .selected_index(sb_selected_idx)
+            .on_click(cx.listener(|view, &idx, _, cx| {
+                view.sidebar_mode = match idx {
+                    0 => SidebarMode::Contents,
+                    1 => SidebarMode::Bookmarks,
+                    2 => SidebarMode::Annotations,
+                    3 => SidebarMode::Search,
+                    4 => SidebarMode::Footnotes,
+                    _ => SidebarMode::Dictionary,
+                };
+                cx.notify();
+            }))
+            .child(Tab::new().icon(IconName::BookOpen).aria_label("Contents"))
+            .child(Tab::new().icon(IconName::Star).aria_label("Bookmarks"))
+            .child(Tab::new().icon(IconName::FileText).aria_label("Notes"))
+            .child(Tab::new().icon(IconName::Search).aria_label("Search"))
+            .child(Tab::new().icon(IconName::Info).aria_label("Footnotes"))
+            .child(Tab::new().icon(IconName::Globe).aria_label("Dictionary"));
+
+        let sidebar_buttons = v_flex()
+            .w_full()
             .border_b_1()
             .border_color(palette.border)
-            .child(sb_tab(
-                "sb_contents",
-                "Contents",
-                SidebarMode::Contents,
-                self.sidebar_mode,
-            ))
-            .child(sb_tab(
-                "sb_bm",
-                "Bookmarks",
-                SidebarMode::Bookmarks,
-                self.sidebar_mode,
-            ))
-            .child(sb_tab(
-                "sb_ann",
-                "Notes",
-                SidebarMode::Annotations,
-                self.sidebar_mode,
-            ))
-            .child(sb_tab(
-                "sb_search",
-                "Search",
-                SidebarMode::Search,
-                self.sidebar_mode,
-            ))
-            .child(sb_tab(
-                "sb_fn",
-                "Footnotes",
-                SidebarMode::Footnotes,
-                self.sidebar_mode,
-            ))
-            .child(sb_tab(
-                "sb_dict",
-                "Dictionary",
-                SidebarMode::Dictionary,
-                self.sidebar_mode,
-            ))
+            .child(div().px_2().pt_2().pb_1().child(sidebar_tabs))
             .child(
-                Button::new("sb-narrow")
-                    .ghost()
-                    .label("−")
-                    .tooltip("Narrow sidebar")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.sidebar_width = (view.sidebar_width - 24.0).max(180.0);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("sb-wide")
-                    .ghost()
-                    .label("+")
-                    .tooltip("Widen sidebar")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.sidebar_width = (view.sidebar_width + 24.0).min(440.0);
-                        cx.notify();
-                    })),
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.muted)
+                            .child(sb_title),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                Button::new("sb-narrow")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Narrow sidebar")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.sidebar_width = (view.sidebar_width - 24.0).max(180.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sb-wide")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Widen sidebar")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.sidebar_width = (view.sidebar_width + 24.0).min(440.0);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
 
         let is_bm = self.bookmarks.contains(&self.current);
-        let bm_label = if is_bm { "★" } else { "☆" };
+        let is_dark = is_palette_dark(&self.theme, &palette);
         let back_btn = self.nav_history.last().map(|&last_sec| {
             Button::new("jump_back")
+                .small()
                 .ghost()
-                .label(format!("⤺ Sec {}", last_sec + 1))
-                .tooltip("Jump back (Alt+← / Backspace)")
+                .icon(IconName::ArrowLeft)
+                .label(format!("Sec {}", last_sec + 1))
+                .tooltip("Jump back (Alt+\u{2190} / Backspace)")
                 .on_click(cx.listener(|v, _, _, cx| v.jump_back(cx)))
                 .into_any_element()
         });
 
         let sb_toggle_btn = {
             let b = Button::new("toggle-sb")
-                .label("Sidebar")
+                .small()
+                .icon(if self.sidebar_open {
+                    IconName::PanelLeftClose
+                } else {
+                    IconName::PanelLeftOpen
+                })
                 .tooltip("Toggle sidebar (Ctrl+\\)");
             let b = if self.sidebar_open {
                 b.outline()
@@ -3472,7 +4260,9 @@ impl Render for ReaderView {
 
         let mut left_controls = h_flex().gap_1().items_center().child(sb_toggle_btn).child(
             Button::new("library")
+                .small()
                 .ghost()
+                .icon(IconName::BookOpen)
                 .label("Library")
                 .tooltip("Back to library (Ctrl+L)")
                 .on_click(on_lib),
@@ -3498,16 +4288,42 @@ impl Render for ReaderView {
             .map(|b| truncate(&b.metadata().title, 36))
             .unwrap_or_default();
 
-        let header_title = match &current_chapter_title {
-            Some(ch) if !ch.is_empty() && ch != &book_title_short => {
-                format!("{book_title_short} · {ch}")
-            }
-            _ => book_title_short,
+        let header_title_el = match &current_chapter_title {
+            Some(ch) if !ch.is_empty() && ch != &book_title_short => h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_center()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .child(book_title_short),
+                )
+                .child(div().text_sm().text_color(palette.muted).child("·"))
+                .child(div().text_sm().text_color(palette.muted).child(ch.clone()))
+                .into_any_element(),
+            _ => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .child(book_title_short),
+                )
+                .into_any_element(),
         };
 
         let find_btn = {
             let b = Button::new("find-btn")
-                .label("Find")
+                .small()
+                .icon(IconName::Search)
                 .tooltip("Find in chapter (Ctrl+F)");
             let b = if self.show_find_bar {
                 b.outline()
@@ -3522,8 +4338,9 @@ impl Render for ReaderView {
 
         let aa_btn = {
             let b = Button::new("aa")
-                .label("Aa")
-                .tooltip("Typography & themes (P)");
+                .small()
+                .icon(IconName::ALargeSmall)
+                .tooltip("Appearance & typography (P)");
             let b = if self.panel == Panel::Typography {
                 b.outline()
             } else {
@@ -3541,8 +4358,9 @@ impl Render for ReaderView {
 
         let more_btn = {
             let b = Button::new("more")
-                .label("\u{22ef}")
-                .tooltip("Book actions");
+                .small()
+                .icon(IconName::Ellipsis)
+                .tooltip("Book actions & navigation");
             let b = if self.panel == Panel::Actions {
                 b.outline()
             } else {
@@ -3559,34 +4377,38 @@ impl Render for ReaderView {
         };
 
         let tts_btn = {
-            let b = Button::new("tts-btn")
-                .label(if self.tts_speaking {
-                    "Stop TTS"
-                } else {
-                    "Speak"
-                })
-                .tooltip("Read aloud / Stop OS Text-to-Speech (V)");
             let b = if self.tts_speaking {
-                b.outline()
+                Button::new("tts-btn")
+                    .small()
+                    .outline()
+                    .icon(IconName::Square)
+                    .label("Stop")
             } else {
-                b.ghost()
-            };
+                Button::new("tts-btn").small().ghost().icon(IconName::Play)
+            }
+            .tooltip("Read aloud / Stop Text-to-Speech (V)");
             b.on_click(cx.listener(|v, _, window, cx| v.toggle_tts(window, cx)))
         };
 
         let right_controls = h_flex()
             .gap_1()
             .items_center()
-            .child(tts_btn)
+            .child(find_btn)
             .child(
                 Button::new("bm")
+                    .small()
                     .ghost()
-                    .label(bm_label)
+                    .icon(if is_bm {
+                        IconName::StarFill
+                    } else {
+                        IconName::Star
+                    })
                     .tooltip("Toggle bookmark (Ctrl+B)")
                     .on_click(on_bm),
             )
             .child(
                 Button::new("highlight")
+                    .small()
                     .ghost()
                     .label("Highlight")
                     .tooltip("Highlight selected text")
@@ -3599,35 +4421,45 @@ impl Render for ReaderView {
                 palette.border,
                 cx.listener(|v, _, _, cx| v.cycle_highlight_color(cx)),
             ))
-            .child(find_btn)
+            .child(tts_btn)
+            .child(Separator::vertical().h(px(16.0)).color(palette.border))
             .child(
-                Button::new("zen-hdr")
+                Button::new("hdr-theme-toggle")
+                    .small()
                     .ghost()
-                    .label("Zen")
-                    .tooltip("Distraction-free mode (Z)")
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_zen_mode(cx))),
+                    .icon(if is_dark {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    })
+                    .tooltip("Switch Light / Dark theme (M)")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.set_theme(if is_dark { "Light" } else { "Dark" }, cx);
+                    })),
             )
             .child(aa_btn)
+            .child(
+                Button::new("zen-hdr")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Maximize)
+                    .tooltip("Distraction-free Zen mode (Z)")
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_zen_mode(cx))),
+            )
             .child(more_btn);
 
         let header = h_flex()
             .w_full()
             .justify_between()
             .items_center()
-            .gap_2()
+            .gap_3()
             .px_3()
-            .py_2()
+            .py_1p5()
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
             .child(left_controls)
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.muted)
-                    .child(header_title),
-            )
+            .child(header_title_el)
             .child(right_controls);
 
         let mut theme_grid = h_flex().gap_2().flex_wrap();
@@ -3645,9 +4477,17 @@ impl Render for ReaderView {
             ));
         }
 
+        let align_idx = match self.text_align.as_str() {
+            "Left" => 1,
+            "Justify" => 2,
+            "Center" => 3,
+            "Right" => 4,
+            _ => 0,
+        };
+
         let mut typography_popover = v_flex()
-            .w(px(344.0))
-            .max_h(px(520.0))
+            .w(px(352.0))
+            .max_h(px(560.0))
             .gap_3()
             .p_4()
             .rounded_lg()
@@ -3661,14 +4501,26 @@ impl Render for ReaderView {
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Appearance & Typography"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::Palette)
+                                    .small()
+                                    .text_color(palette.muted),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Appearance & Typography"),
+                            ),
                     )
                     .child(
                         Button::new("reset-display")
+                            .xsmall()
                             .ghost()
+                            .icon(IconName::RotateCw)
                             .label("Reset")
                             .tooltip("Reset typography to defaults")
                             .on_click(cx.listener(|v, _, _, cx| v.reset_display(cx))),
@@ -3681,36 +4533,206 @@ impl Render for ReaderView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.muted)
-                            .child("Bg"),
-                    )
-                    .child(Input::new(&self.custom_bg_input).w(px(110.0)))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette.muted)
-                            .child("Fg"),
-                    )
-                    .child(Input::new(&self.custom_fg_input).w(px(110.0))),
+                    .child(div().text_xs().text_color(palette.muted).child("Bg"))
+                    .child(Input::new(&self.custom_bg_input).xsmall().w(px(108.0)))
+                    .child(div().text_xs().text_color(palette.muted).child("Fg"))
+                    .child(Input::new(&self.custom_fg_input).xsmall().w(px(108.0))),
             );
         }
 
         typography_popover = typography_popover
-            .child(div().w_full().h(px(1.0)).bg(palette.border))
+            .child(Separator::horizontal().color(palette.border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Reading mode"),
+                    )
+                    .child(
+                        TabBar::new("typo-mode")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(if self.paginated_mode { 1 } else { 0 })
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                let want = idx == 1;
+                                if v.paginated_mode != want {
+                                    v.paginated_mode = want;
+                                    v.current_page = 0;
+                                    v.sync_state();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label("Scrolled"))
+                            .child(Tab::new().label("Paginated")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Layout"),
+                    )
+                    .child(
+                        TabBar::new("typo-pages")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(if self.two_page { 1 } else { 0 })
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                let want_two = idx == 1;
+                                if v.two_page != want_two {
+                                    v.toggle_two_page(cx);
+                                }
+                            }))
+                            .child(Tab::new().label("Single"))
+                            .child(Tab::new().label("Two-page")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Alignment"),
+                    )
+                    .child(
+                        TabBar::new("typo-align")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(align_idx)
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                v.text_align = match idx {
+                                    1 => "Left".to_string(),
+                                    2 => "Justify".to_string(),
+                                    3 => "Center".to_string(),
+                                    4 => "Right".to_string(),
+                                    _ => "Default".to_string(),
+                                };
+                                v.justify = v.text_align == "Left" || v.text_align == "Justify";
+                                v.sync_state();
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Auto"))
+                            .child(Tab::new().label("Left"))
+                            .child(Tab::new().label("Justify"))
+                            .child(Tab::new().label("Center"))
+                            .child(Tab::new().label("Right")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Hyphenation"),
+                    )
+                    .child(
+                        TabBar::new("typo-hyphen")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(if self.hyphenation { 1 } else { 0 })
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                let want = idx == 1;
+                                if v.hyphenation != want {
+                                    v.hyphenation = want;
+                                    v.sync_state();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label("Off"))
+                            .child(Tab::new().label("On")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Bionic reading"),
+                    )
+                    .child(
+                        TabBar::new("typo-bionic")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(if self.bionic_reading { 1 } else { 0 })
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                let want = idx == 1;
+                                if v.bionic_reading != want {
+                                    v.bionic_reading = want;
+                                    v.sync_state();
+                                    v.load_current(cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label("Off"))
+                            .child(Tab::new().label("On")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Typeface"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(self.font_family.clone()),
+                            )
+                            .child(
+                                Button::new("tf-cycle")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Next font")
+                                    .on_click(cx.listener(|v, _, _, cx| v.cycle_font(cx))),
+                            ),
+                    ),
+            )
+            .child(Separator::horizontal().color(palette.border))
             .child(setting_row(
                 "Font size",
                 format!("{:.0} px", self.font_size),
                 Button::new("fs-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_font_size(-1.0, cx)))
                     .into_any_element(),
                 Button::new("fs-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_font_size(1.0, cx)))
                     .into_any_element(),
             ))
@@ -3718,13 +4740,15 @@ impl Render for ReaderView {
                 "Line height",
                 format!("{:.1}", self.line_height),
                 Button::new("lh-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_line_height(-0.1, cx)))
                     .into_any_element(),
                 Button::new("lh-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_line_height(0.1, cx)))
                     .into_any_element(),
             ))
@@ -3732,13 +4756,15 @@ impl Render for ReaderView {
                 "Margin",
                 format!("{:.0} px", self.margin),
                 Button::new("mg-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_margin(-4.0, cx)))
                     .into_any_element(),
                 Button::new("mg-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_margin(4.0, cx)))
                     .into_any_element(),
             ))
@@ -3746,27 +4772,31 @@ impl Render for ReaderView {
                 "Text width",
                 format!("{:.0} px", self.max_width),
                 Button::new("mw-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_width(-40.0, cx)))
                     .into_any_element(),
                 Button::new("mw-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_width(40.0, cx)))
                     .into_any_element(),
             ))
             .child(setting_row(
-                "Speed",
+                "Reading speed",
                 format!("{} wpm", self.state.wpm),
                 Button::new("wpm-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_wpm(-20, cx)))
                     .into_any_element(),
                 Button::new("wpm-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_wpm(20, cx)))
                     .into_any_element(),
             ))
@@ -3774,49 +4804,22 @@ impl Render for ReaderView {
                 "TTS speed",
                 format!("{:.1}x", self.tts_rate),
                 Button::new("tts-dec")
-                    .ghost()
-                    .label("\u{2212}")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|v, _, window, cx| v.adjust_tts_rate(-0.1, window, cx)))
                     .into_any_element(),
                 Button::new("tts-inc")
-                    .ghost()
-                    .label("+")
+                    .xsmall()
+                    .outline()
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|v, _, window, cx| v.adjust_tts_rate(0.1, window, cx)))
                     .into_any_element(),
-            ))
-            .child(div().w_full().h(px(1.0)).bg(palette.border))
-            .child(cycle_row(
-                "Typeface",
-                &self.font_family,
-                "tf",
-                cx.listener(|v, _, _, cx| v.cycle_font(cx)),
-            ))
-            .child(cycle_row(
-                "Align",
-                &self.text_align,
-                "al",
-                cx.listener(|v, _, _, cx| {
-                    v.text_align = match v.text_align.as_str() {
-                        "Default" => "Left".to_string(),
-                        "Left" => "Center".to_string(),
-                        "Center" => "Right".to_string(),
-                        _ => "Default".to_string(),
-                    };
-                    v.justify = v.text_align == "Left";
-                    v.sync_state();
-                    cx.notify();
-                }),
-            ))
-            .child(cycle_row(
-                "Pages",
-                if self.two_page { "Two" } else { "One" },
-                "pg",
-                cx.listener(|v, _, _, cx| v.toggle_two_page(cx)),
             ));
 
         let actions_popover = v_flex()
-            .w(px(284.0))
-            .gap_2()
+            .w(px(268.0))
+            .gap_1p5()
             .p_3()
             .rounded_lg()
             .bg(palette.surface)
@@ -3826,18 +4829,19 @@ impl Render for ReaderView {
             .shadow_lg()
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.muted)
                     .child("NAVIGATE"),
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
-                    .child(Input::new(&self.goto_input).flex_1())
+                    .child(Input::new(&self.goto_input).small().flex_1())
                     .child(
                         Button::new("go")
+                            .small()
                             .outline()
                             .label("Go")
                             .on_click(cx.listener(|v, _ev, _w, cx| {
@@ -3861,21 +4865,24 @@ impl Render for ReaderView {
                             })),
                     ),
             )
-            .child(div().w_full().h(px(1.0)).bg(palette.border))
+            .child(Separator::horizontal().color(palette.border))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.muted)
                     .child("BOOK"),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
+                v_flex()
+                    .gap_0p5()
                     .child(
                         Button::new("info")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Info)
                             .label("Book info\u{2026}")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.panel = Panel::None;
@@ -3885,9 +4892,29 @@ impl Render for ReaderView {
                             })),
                     )
                     .child(
-                        Button::new("validate")
+                        Button::new("xray")
+                            .small()
                             .ghost()
-                            .label("Validate\u{2026}")
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Search)
+                            .label("X-Ray entities\u{2026}")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.panel = Panel::None;
+                                if let Some(book) = &v.book {
+                                    v.xray_modal = Some(book.build_xray(40));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("validate")
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Check)
+                            .label("Validate structure\u{2026}")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.panel = Panel::None;
                                 if let Some(body) = v.validation_body() {
@@ -3897,7 +4924,11 @@ impl Render for ReaderView {
                     )
                     .child(
                         Button::new("citations")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::FileText)
                             .label("Citations\u{2026}")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.panel = Panel::None;
@@ -3908,7 +4939,11 @@ impl Render for ReaderView {
                     )
                     .child(
                         Button::new("exportbook")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::BookOpen)
                             .label("Export / Convert\u{2026}")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.panel = Panel::None;
@@ -3918,7 +4953,11 @@ impl Render for ReaderView {
                     )
                     .child(
                         Button::new("optimizeepub")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::RotateCw)
                             .label("Optimize EPUB\u{2026}")
                             .on_click(cx.listener(|v, _, window, cx| {
                                 v.panel = Panel::None;
@@ -3927,7 +4966,11 @@ impl Render for ReaderView {
                     )
                     .child(
                         Button::new("export")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::FileText)
                             .label("Export notes\u{2026}")
                             .on_click(cx.listener(|v, _, window, cx| {
                                 v.panel = Panel::None;
@@ -3935,31 +4978,37 @@ impl Render for ReaderView {
                             })),
                     ),
             )
-            .child(div().w_full().h(px(1.0)).bg(palette.border))
+            .child(Separator::horizontal().color(palette.border))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.muted)
                     .child("READING & WINDOW"),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
+                v_flex()
+                    .gap_0p5()
                     .child(
                         Button::new("copy-act")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Copy)
                             .label("Copy selection")
                             .on_click(on_copy),
                     )
                     .child(
                         Button::new("flow-act")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
                             .label(if self.rtl_mode {
-                                "Flow: RTL"
+                                "Reading flow: RTL"
                             } else {
-                                "Flow: LTR"
+                                "Reading flow: LTR"
                             })
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.rtl_mode = !v.rtl_mode;
@@ -3968,19 +5017,30 @@ impl Render for ReaderView {
                     )
                     .child(
                         Button::new("open-act")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::FolderOpen)
                             .label("Open file\u{2026}")
                             .on_click(on_open),
                     )
                     .child(
                         Button::new("fs")
+                            .small()
                             .ghost()
-                            .label("Fullscreen")
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Maximize)
+                            .label("Fullscreen (F11)")
                             .on_click(on_fs),
                     )
                     .child(
                         Button::new("newwin")
+                            .small()
                             .ghost()
+                            .w_full()
+                            .justify_start()
                             .label("New window")
                             .on_click(cx.listener(|_view, _ev, _window, cx| {
                                 let options = window_options();
@@ -3992,9 +5052,87 @@ impl Render for ReaderView {
                             })),
                     )
                     .child(
-                        Button::new("sc-modal")
+                        Button::new("sync-export")
+                            .small()
                             .ghost()
-                            .label("Shortcuts (?)")
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Copy)
+                            .label("Export sync JSON\u{2026}")
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.panel = Panel::None;
+                                v.sync_state();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("eparna-sync.json")
+                                    .add_filter("JSON", &["json"])
+                                    .save_file()
+                                {
+                                    let sync = build_sync_state(&v.state);
+                                    match serde_json::to_string_pretty(&sync)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|s| {
+                                            std::fs::write(&path, s).map_err(|e| e.to_string())
+                                        }) {
+                                        Ok(()) => notify_simple(
+                                            window,
+                                            cx,
+                                            "Sync Exported",
+                                            format!("{}", path.display()),
+                                        ),
+                                        Err(e) => {
+                                            notify_simple(window, cx, "Sync Export Failed", e)
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sync-import")
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::FolderOpen)
+                            .label("Import sync JSON\u{2026}")
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.panel = Panel::None;
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("JSON", &["json"])
+                                    .pick_file()
+                                {
+                                    match std::fs::read_to_string(&path)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|s| {
+                                            serde_json::from_str::<ebook_rs::SyncState>(&s)
+                                                .map_err(|e| e.to_string())
+                                        }) {
+                                        Ok(remote) => {
+                                            let count = merge_sync_state(&mut v.state, &remote);
+                                            v.save_state();
+                                            notify_simple(
+                                                window,
+                                                cx,
+                                                "Sync Merged",
+                                                format!("Updated {count} book(s)"),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            notify_simple(window, cx, "Sync Import Failed", e)
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-modal")
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(IconName::Info)
+                            .label("Keyboard shortcuts (?)")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.panel = Panel::None;
                                 v.show_shortcuts_modal(cx);
@@ -4009,14 +5147,20 @@ impl Render for ReaderView {
                 .items_center()
                 .gap_2()
                 .px_3()
-                .py_2()
+                .py_1p5()
                 .bg(palette.surface)
                 .border_b_1()
                 .border_color(palette.border)
-                .child(div().text_size(px(12.0)).child("Find in chapter:"))
-                .child(Input::new(&self.find_in_page_input).w(px(220.0)))
+                .child(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(palette.muted),
+                )
+                .child(Input::new(&self.find_in_page_input).small().w(px(240.0)))
                 .child(
                     Button::new("find-hl")
+                        .small()
+                        .outline()
                         .label("Highlight")
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.active_search_query =
@@ -4027,6 +5171,7 @@ impl Render for ReaderView {
                 )
                 .child(
                     Button::new("find-clear")
+                        .small()
                         .ghost()
                         .label("Clear")
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -4035,10 +5180,13 @@ impl Render for ReaderView {
                             cx.notify();
                         })),
                 )
+                .child(div().flex_1())
                 .child(
                     Button::new("find-close")
+                        .xsmall()
                         .ghost()
-                        .label("\u{2715}")
+                        .icon(IconName::Close)
+                        .tooltip("Close find bar (Esc)")
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.show_find_bar = false;
                             v.active_search_query.clear();
@@ -4118,13 +5266,31 @@ impl Render for ReaderView {
         } else {
             Some(self.active_search_query.as_str())
         };
+        let viewport_h: f32 = {
+            let h: f32 = window.viewport_size().height.into();
+            (h - 110.0).max(260.0)
+        };
+        let fxl_max_w = self
+            .book
+            .as_ref()
+            .and_then(|b| b.get_section(self.current).ok())
+            .and_then(|s| match (s.viewport_width, s.viewport_height) {
+                (Some(vw), Some(vh)) if vw > 0.0 && vh > 0.0 => {
+                    Some((viewport_h * (vw as f32 / vh as f32)).clamp(240.0, max_width))
+                }
+                _ => None,
+            })
+            .unwrap_or(max_width);
+        let tts_hl = self.tts_active_snippet.as_deref();
+        let computed_total_pages = std::cell::Cell::new(self.total_pages);
         let render_page = |id: String,
                            section_idx: usize,
+                           page_idx_override: Option<usize>,
                            dom: Option<&ebook_rs::EbookDomTree>,
                            fallback_html: String| {
             let page_div = div()
                 .min_w(px(0.0))
-                .max_w(px(max_width))
+                .max_w(px(fxl_max_w))
                 .w_full()
                 .h_full()
                 .px(px(margin))
@@ -4152,14 +5318,82 @@ impl Render for ReaderView {
                     font_family: &self.font_family,
                     text_align: &self.text_align,
                     rtl_mode: self.rtl_mode,
+                    hyphenation: self.hyphenation,
+                    book_lang: &self.book_lang,
                     column_px,
                     annotations: &sec_annotations,
                     active_search,
+                    tts_highlight: tts_hl,
                     image_cache: &self.image_cache,
                     on_link_click: on_link_click.clone(),
+                    selection_anchor: &self.selection_anchor,
+                    last_link_pos: &self.last_link_pos,
                 };
-                let rendered = render_ebook_dom(dom, &cfg);
-                if section_idx == self.current {
+                let cache_key = PreparedRenderCacheKey {
+                    id_prefix: scoped_id.clone(),
+                    theme: self.theme.clone(),
+                    font_size_bits: font_size.to_bits(),
+                    line_height_bits: line_height.to_bits(),
+                    font_family: self.font_family.clone(),
+                    text_align: self.text_align.clone(),
+                    rtl_mode: self.rtl_mode,
+                    bionic_reading: self.bionic_reading,
+                    hyphenation: self.hyphenation,
+                    column_px_bits: column_px.to_bits(),
+                    active_search: active_search.map(str::to_string),
+                    tts_highlight: tts_hl.map(str::to_string),
+                    annotations_sig: sec_annotations
+                        .iter()
+                        .filter(|a| a.is_highlight())
+                        .map(|a| {
+                            (
+                                a.color.clone(),
+                                a.quote.clone(),
+                                a.style.clone(),
+                                a.block_index,
+                                a.char_range,
+                            )
+                        })
+                        .collect(),
+                };
+                let rendered = {
+                    let mut cache = self.prepared_render_cache.borrow_mut();
+                    let prepared_ref = if let Some((existing_key, _)) = cache.get(&section_idx)
+                        && existing_key == &cache_key
+                    {
+                        &cache.get(&section_idx).unwrap().1
+                    } else {
+                        let prepared = PreparedDom::build(dom, &cfg);
+                        cache.insert(section_idx, (cache_key, prepared));
+                        &cache.get(&section_idx).unwrap().1
+                    };
+                    if let Some(p_idx) = page_idx_override {
+                        let (el, total_p) = prepared_ref.render_page(
+                            p_idx,
+                            column_px,
+                            viewport_h,
+                            &cfg.palette,
+                            &cfg.on_link_click,
+                            cfg.selection_anchor,
+                            cfg.last_link_pos,
+                        );
+                        computed_total_pages.set(total_p);
+                        el
+                    } else {
+                        prepared_ref.render_virtualized(
+                            cur_scroll_y,
+                            viewport_h,
+                            column_px,
+                            &cfg.palette,
+                            &cfg.on_link_click,
+                            cfg.selection_anchor,
+                            cfg.last_link_pos,
+                        )
+                    }
+                };
+                if page_idx_override.is_some() {
+                    page_div.py_2().child(rendered)
+                } else if section_idx == self.current {
                     page_div
                         .relative()
                         .child(
@@ -4201,24 +5435,26 @@ impl Render for ReaderView {
         };
         let margin_prev = div().flex().items_center().px_1().child(
             Button::new("edge-prev")
+                .small()
                 .ghost()
-                .label(if self.rtl_mode {
-                    "\u{203a}"
+                .icon(if self.rtl_mode {
+                    IconName::ChevronRight
                 } else {
-                    "\u{2039}"
+                    IconName::ChevronLeft
                 })
-                .tooltip("Previous section (←)")
+                .tooltip("Previous section (\u{2190})")
                 .on_click(cx.listener(|v, _, _, cx| v.prev(cx))),
         );
         let margin_next = div().flex().items_center().px_1().child(
             Button::new("edge-next")
+                .small()
                 .ghost()
-                .label(if self.rtl_mode {
-                    "\u{2039}"
+                .icon(if self.rtl_mode {
+                    IconName::ChevronLeft
                 } else {
-                    "\u{203a}"
+                    IconName::ChevronRight
                 })
-                .tooltip("Next section (→)")
+                .tooltip("Next section (\u{2192})")
                 .on_click(cx.listener(|v, _, _, cx| v.next(cx))),
         );
 
@@ -4235,7 +5471,58 @@ impl Render for ReaderView {
                 }),
             )
             .child(margin_prev)
-            .child(if self.two_page {
+            .child(if self.paginated_mode && self.two_page {
+                let left_p = self.current_page;
+                let right_p = self.current_page + 1;
+                let p1 = render_page(
+                    "content".to_string(),
+                    self.current,
+                    Some(left_p),
+                    self.cached_dom.as_ref(),
+                    html.clone(),
+                );
+                let total_p = computed_total_pages.get();
+                let right_el = if right_p < total_p {
+                    render_page(
+                        "content-r".to_string(),
+                        self.current,
+                        Some(right_p),
+                        self.cached_dom.as_ref(),
+                        String::new(),
+                    )
+                } else {
+                    div().flex_1().h_full()
+                };
+                self.total_pages = total_p;
+                h_flex()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .h_full()
+                    .gap_4()
+                    .overflow_hidden()
+                    .child(p1)
+                    .child(Separator::vertical().color(palette.border))
+                    .child(right_el)
+                    .into_any_element()
+            } else if self.paginated_mode {
+                let p1 = render_page(
+                    "content".to_string(),
+                    self.current,
+                    Some(self.current_page),
+                    self.cached_dom.as_ref(),
+                    html.clone(),
+                );
+                self.total_pages = computed_total_pages.get();
+                div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .justify_center()
+                    .child(p1)
+                    .into_any_element()
+            } else if self.two_page {
                 h_flex()
                     .min_w(px(0.0))
                     .flex_1()
@@ -4244,12 +5531,14 @@ impl Render for ReaderView {
                     .child(render_page(
                         "content".to_string(),
                         self.current,
+                        None,
                         self.cached_dom.as_ref(),
                         html.clone(),
                     ))
                     .child(render_page(
                         "content2".to_string(),
                         self.current + 1,
+                        None,
                         dom2.as_ref(),
                         String::new(),
                     ))
@@ -4265,6 +5554,7 @@ impl Render for ReaderView {
                     .child(render_page(
                         "content".to_string(),
                         self.current,
+                        None,
                         self.cached_dom.as_ref(),
                         html.clone(),
                     ))
@@ -4317,6 +5607,12 @@ impl Render for ReaderView {
                     view.cancel_passphrase(cx);
                 } else if view.export_modal {
                     view.export_modal = false;
+                    cx.notify();
+                } else if view.xray_modal.is_some() {
+                    view.xray_modal = None;
+                    cx.notify();
+                } else if view.footnote_popover.is_some() {
+                    view.footnote_popover = None;
                     cx.notify();
                 } else if view.modal.is_some() {
                     view.close_modal(cx);
@@ -4570,8 +5866,9 @@ impl Render for ReaderView {
                                         )
                                         .child(
                                             Button::new("exp-modal-x")
+                                                .xsmall()
                                                 .ghost()
-                                                .label("\u{2715}")
+                                                .icon(IconName::Close)
                                                 .tooltip("Close (Esc)")
                                                 .on_click(cx.listener(|v, _, _, cx| {
                                                     v.export_modal = false;
@@ -4608,6 +5905,151 @@ impl Render for ReaderView {
                                                     cx.notify();
                                                 })),
                                         ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            } else if let Some(xray) = &self.xray_modal {
+                let mut list = v_flex().gap_2();
+                if xray.entities.is_empty() {
+                    list = list.child(empty_state(
+                        IconName::Search,
+                        "No recurring entities",
+                        "No recurring characters, places, or key terms were detected in this book.",
+                        palette,
+                    ));
+                } else {
+                    for (i, entity) in xray.entities.iter().enumerate() {
+                        let mut ch_row = h_flex().gap_1().flex_wrap().items_center();
+                        for &sec_idx in entity.chapters.iter().take(6) {
+                            ch_row = ch_row.child(
+                                Button::new(format!("xray-{i}-sec-{sec_idx}"))
+                                    .xsmall()
+                                    .outline()
+                                    .label(format!("Sec {}", sec_idx + 1))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.xray_modal = None;
+                                        v.jump(sec_idx, cx);
+                                    })),
+                            );
+                        }
+                        let mut card = v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded_md()
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(entity.name.clone()),
+                                            )
+                                            .child(
+                                                Tag::secondary()
+                                                    .xsmall()
+                                                    .child(entity.kind.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child(format!("{} mentions", entity.count)),
+                                    ),
+                            );
+                        let excerpt = entity.first_appearance.excerpt.trim();
+                        if !excerpt.is_empty() {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(format!("\"{excerpt}\"")),
+                            );
+                        }
+                        if !entity.chapters.is_empty() {
+                            card = card.child(ch_row);
+                        }
+                        list = list.child(card);
+                    }
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000088))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, _, _, cx| {
+                                v.xray_modal = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(640.0))
+                                .max_h(px(560.0))
+                                .gap_3()
+                                .rounded_lg()
+                                .bg(palette.bg)
+                                .text_color(palette.fg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .p_4()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("X-Ray Entities"),
+                                                )
+                                                .child(Tag::secondary().xsmall().child(format!(
+                                                    "{} total",
+                                                    xray.total_entities
+                                                ))),
+                                        )
+                                        .child(
+                                            Button::new("xray-modal-x")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close (Esc)")
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.xray_modal = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("xray-modal-scroll")
+                                        .flex_1()
+                                        .overflow_y_scrollbar()
+                                        .child(list),
                                 ),
                         )
                         .into_any_element(),
@@ -4669,11 +6111,18 @@ impl Render for ReaderView {
                 None
             };
 
-        let status_line = if self.selection_status.is_empty() {
-            status
+        let mut status_left_line = if self.paginated_mode {
+            format!(
+                "{status_left}  ·  Page {}/{}",
+                (self.current_page + 1).min(self.total_pages.max(1)),
+                self.total_pages.max(1)
+            )
         } else {
-            format!("{} — {}", status, self.selection_status)
+            status_left
         };
+        if !self.selection_status.is_empty() {
+            status_left_line = format!("{status_left_line}  ·  {}", self.selection_status);
+        }
 
         let total_secs = self.book.as_ref().map(|b| b.sections().len()).unwrap_or(0);
         let scrubber_preview = std::sync::Arc::new({
@@ -4726,29 +6175,45 @@ impl Render for ReaderView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .text_color(palette.muted)
-                            .child(status_line),
+                            .child(status_left_line),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(palette.muted)
+                            .child(status_center),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
+                            .flex_1()
+                            .justify_end()
+                            .gap_0p5()
                             .items_center()
                             .child(
                                 Button::new("prev")
+                                    .xsmall()
                                     .ghost()
-                                    .label(if self.rtl_mode {
-                                        "\u{203a}"
+                                    .icon(if self.rtl_mode {
+                                        IconName::ChevronRight
                                     } else {
-                                        "\u{2039}"
+                                        IconName::ChevronLeft
                                     })
-                                    .tooltip("Previous section (←)")
+                                    .tooltip("Previous section (\u{2190})")
                                     .on_click(on_prev),
                             )
                             .child(
                                 Button::new("pos-jump")
+                                    .xsmall()
                                     .ghost()
-                                    .label(format!("{pos} ({progress:.0}%)"))
+                                    .label(format!("{progress:.1}%"))
                                     .tooltip("Go to section or percentage")
                                     .on_click(cx.listener(|v, _, _, cx| {
                                         v.panel = if v.panel == Panel::Actions {
@@ -4761,13 +6226,14 @@ impl Render for ReaderView {
                             )
                             .child(
                                 Button::new("next")
+                                    .xsmall()
                                     .ghost()
-                                    .label(if self.rtl_mode {
-                                        "\u{2039}"
+                                    .icon(if self.rtl_mode {
+                                        IconName::ChevronLeft
                                     } else {
-                                        "\u{203a}"
+                                        IconName::ChevronRight
                                     })
-                                    .tooltip("Next section (→)")
+                                    .tooltip("Next section (\u{2192})")
                                     .on_click(on_next),
                             ),
                     ),
@@ -4775,6 +6241,7 @@ impl Render for ReaderView {
 
         let mut root = if self.zen_mode
             && self.modal.is_none()
+            && self.xray_modal.is_none()
             && !self.passphrase_modal
             && !self.export_modal
             && !self.command_palette_open
@@ -4836,7 +6303,7 @@ impl Render for ReaderView {
             root = root.child(pop);
         }
 
-        // Floating selection action bar
+        // Floating selection action bar (anchored above selection when bounds are known)
         let sel_preview = if overlay.is_none() && !self.command_palette_open {
             Self::selected_text(window, cx)
         } else {
@@ -4852,6 +6319,7 @@ impl Render for ReaderView {
                 .bg(palette.surface)
                 .border_1()
                 .border_color(palette.border)
+                .shadow_md()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for color_name in ["yellow", "green", "blue", "pink", "purple"] {
                 let c = color_name.to_string();
@@ -4867,39 +6335,180 @@ impl Render for ReaderView {
                     }),
                 ));
             }
+            for &(style_id, style_lbl) in &[
+                ("highlight", "Fill"),
+                ("underline", "Line"),
+                ("squiggly", "Wave"),
+            ] {
+                let s_owned = style_id.to_string();
+                let active = self.highlight_style == style_id;
+                let btn = Button::new(format!("fsel-st-{style_id}"))
+                    .xsmall()
+                    .label(style_lbl);
+                let btn = if active { btn.outline() } else { btn.ghost() };
+                sel_bar = sel_bar.child(btn.on_click(cx.listener(move |v, _, window, cx| {
+                    v.highlight_style = s_owned.clone();
+                    v.highlight_selection(window, cx);
+                })));
+            }
             let sel_for_lookup = sel_preview.clone();
-            sel_bar =
-                sel_bar
-                    .child(
-                        Button::new("fsel-copy")
-                            .ghost()
-                            .label("Copy")
-                            .on_click(cx.listener(|v, _, window, cx| v.copy_selection(window, cx))),
-                    )
-                    .child(Button::new("fsel-lookup").ghost().label("Define").on_click(
-                        cx.listener(move |v, _, _, cx| {
+            sel_bar = sel_bar
+                .child(Separator::vertical().h(px(14.0)).color(palette.border))
+                .child(
+                    Button::new("fsel-copy")
+                        .xsmall()
+                        .ghost()
+                        .label("Copy")
+                        .on_click(cx.listener(|v, _, window, cx| v.copy_selection(window, cx))),
+                )
+                .child(
+                    Button::new("fsel-lookup")
+                        .xsmall()
+                        .ghost()
+                        .label("Define")
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             let w = sel_for_lookup.split_whitespace().next().unwrap_or("");
                             if !w.is_empty() {
                                 v.sidebar_open = true;
                                 v.lookup_word(w, cx);
                             }
-                        }),
-                    ))
-                    .child(
-                        Button::new("fsel-tts")
-                            .ghost()
-                            .label("Speak")
-                            .on_click(cx.listener(|v, _, window, cx| v.toggle_tts(window, cx))),
-                    );
+                        })),
+                )
+                .child(
+                    Button::new("fsel-tts")
+                        .xsmall()
+                        .ghost()
+                        .label("Speak")
+                        .on_click(cx.listener(|v, _, window, cx| v.toggle_tts(window, cx))),
+                );
+
+            let anchored_pos = self
+                .selection_anchor
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.bounds));
+            if let Some(b) = anchored_pos {
+                let vp = window.viewport_size();
+                let vw: f32 = vp.width.into();
+                let top_y: f32 = b.origin.y.into();
+                let left_x: f32 = b.origin.x.into();
+                let bar_y = (top_y - 44.0).max(52.0);
+                let bar_x = left_x.clamp(12.0, (vw - 440.0).max(12.0));
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top(px(bar_y))
+                        .left(px(bar_x))
+                        .child(sel_bar),
+                );
+            } else {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(54.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(sel_bar),
+                );
+            }
+        }
+
+        // Inline anchored footnote popover
+        if let Some((fn_title, fn_body, fn_pos)) = self.footnote_popover.clone() {
+            let vp = window.viewport_size();
+            let vw: f32 = vp.width.into();
+            let vh: f32 = vp.height.into();
+            let (px_x, px_y) = if let Some(pt) = fn_pos {
+                let x: f32 = pt.x.into();
+                let y: f32 = pt.y.into();
+                (
+                    x.clamp(16.0, (vw - 376.0).max(16.0)),
+                    (y + 18.0).clamp(56.0, (vh - 240.0).max(56.0)),
+                )
+            } else {
+                (((vw - 360.0) / 2.0).max(16.0), (vh - 240.0).max(56.0))
+            };
+            let title_exp = fn_title.clone();
+            let body_exp = fn_body.clone();
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(54.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(sel_bar),
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, _, cx| {
+                            v.footnote_popover = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .absolute()
+                            .top(px(px_y))
+                            .left(px(px_x))
+                            .w(px(360.0))
+                            .max_h(px(220.0))
+                            .p_3()
+                            .gap_2()
+                            .rounded_lg()
+                            .bg(palette.surface)
+                            .text_color(palette.fg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(fn_title),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("fn-pop-expand")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Expand")
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.footnote_popover = None;
+                                                        v.show_modal(
+                                                            &title_exp,
+                                                            body_exp.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("fn-pop-close")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.footnote_popover = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("fn-pop-scroll")
+                                    .flex_1()
+                                    .overflow_y_scrollbar()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .child(fn_body),
+                            ),
+                    ),
             );
         }
 
@@ -5083,12 +6692,15 @@ impl Render for ReaderView {
                                             .child("Command Palette (Ctrl+K)"),
                                     )
                                     .child(
-                                        Button::new("cp-close").ghost().label("\u{2715}").on_click(
-                                            cx.listener(|v, _, _, cx| {
+                                        Button::new("cp-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .tooltip("Close (Esc)")
+                                            .on_click(cx.listener(|v, _, _, cx| {
                                                 v.command_palette_open = false;
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })),
                                     ),
                             )
                             .child(Input::new(&self.command_palette_input))
@@ -5109,18 +6721,22 @@ impl Render for ReaderView {
 
         if let Some(busy) = &self.busy_message {
             root = root.child(
-                div()
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .absolute()
-                    .bottom(px(44.0))
+                    .bottom(px(48.0))
                     .right(px(16.0))
                     .px_3()
-                    .py_1p5()
+                    .py_2()
                     .rounded_md()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
-                    .text_size(px(12.0))
+                    .shadow_md()
+                    .text_xs()
                     .text_color(palette.fg)
+                    .child(Spinner::new().small())
                     .child(busy.clone()),
             );
         }

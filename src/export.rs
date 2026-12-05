@@ -1,4 +1,4 @@
-use crate::models::{Annotation, RecentBook};
+use crate::models::{Annotation, PersistedState, RecentBook};
 use std::path::Path;
 
 /// Sanitize a book title for use as a default export filename stem.
@@ -21,11 +21,21 @@ pub fn sanitize_filename(title: &str) -> String {
     }
 }
 
-/// Export `book` to the format implied by `path`'s extension using `ebook-rs` 0.20.0
+/// Export `book` to the format implied by `path`'s extension using `ebook-rs` 0.21.0
 /// multi-format codecs, WebPub manifest (`.webpub.json`), or RAG chunks JSON for `.json`.
 pub fn export_book_bytes(
     book: &ebook_rs::Book,
     path: &Path,
+) -> Result<Vec<u8>, ebook_rs::EbookError> {
+    export_book_bytes_with_options(book, path, &ebook_rs::ConversionOptions::default())
+}
+
+/// Export `book` to the format implied by `path`'s extension with custom
+/// [`ebook_rs::ConversionOptions`].
+pub fn export_book_bytes_with_options(
+    book: &ebook_rs::Book,
+    path: &Path,
+    options: &ebook_rs::ConversionOptions,
 ) -> Result<Vec<u8>, ebook_rs::EbookError> {
     let lower_name = path
         .file_name()
@@ -33,7 +43,7 @@ pub fn export_book_bytes(
         .unwrap_or("")
         .to_ascii_lowercase();
     if lower_name.ends_with(".kepub.epub") {
-        return book.export_format_bytes("kepub");
+        return book.export_format_bytes_with_options("kepub", options);
     }
     if lower_name.ends_with(".webpub.json") {
         return book
@@ -51,7 +61,79 @@ pub fn export_book_bytes(
         return serde_json::to_vec_pretty(&chunks)
             .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to serialize RAG JSON: {e}")));
     }
-    book.export_format_bytes(&ext)
+    book.export_format_bytes_with_options(&ext, options)
+}
+
+/// Export `book` to the format implied by `path`'s extension after running a custom
+/// [`ebook_rs::TransformPipeline`] and [`ebook_rs::ConversionOptions`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn export_book_bytes_with_pipeline(
+    book: &ebook_rs::Book,
+    path: &Path,
+    options: &ebook_rs::ConversionOptions,
+    pipeline: &ebook_rs::TransformPipeline,
+) -> Result<Vec<u8>, ebook_rs::EbookError> {
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower_name.ends_with(".kepub.epub") {
+        return book.export_format_bytes_with_pipeline("kepub", options, pipeline);
+    }
+    if lower_name.ends_with(".webpub.json") {
+        return book
+            .to_webpub_json()
+            .map(|s| s.into_bytes())
+            .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to export WebPub JSON: {e}")));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "json" {
+        let chunks = book.to_rag_chunks(&ebook_rs::RagChunkConfig::default());
+        return serde_json::to_vec_pretty(&chunks)
+            .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to serialize RAG JSON: {e}")));
+    }
+    book.export_format_bytes_with_pipeline(&ext, options, pipeline)
+}
+
+/// Extract and format recurring entities, characters, and key terms via offline X-Ray.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn format_xray(book: &ebook_rs::Book) -> String {
+    let index = book.build_xray(40);
+    if index.entities.is_empty() {
+        return "No recurring entities detected in this book.".to_string();
+    }
+    let mut out = format!(
+        "Detected {} recurring entities (top {} shown):\n",
+        index.total_entities,
+        index.entities.len()
+    );
+    for entity in &index.entities {
+        let chapters: Vec<String> = entity
+            .chapters
+            .iter()
+            .take(8)
+            .map(|c| (c + 1).to_string())
+            .collect();
+        let ch_summary = if entity.chapters.len() > 8 {
+            format!("{}…", chapters.join(", "))
+        } else {
+            chapters.join(", ")
+        };
+        out.push_str(&format!(
+            "\n• {} [{}] — {} mention(s) · sec {}\n",
+            entity.name, entity.kind, entity.count, ch_summary
+        ));
+        let excerpt = entity.first_appearance.excerpt.trim();
+        if !excerpt.is_empty() {
+            out.push_str(&format!("  \"{excerpt}\"\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Check whether an export format identifier or compound extension is supported.
@@ -85,8 +167,18 @@ pub fn format_annotations_w3c_json(
             "purple" => "#ce93d8",
             _ => "#fff59d",
         };
-        let cfi = cfi_for(a.section);
-        let selected = (!a.quote.trim().is_empty()).then_some(a.quote.as_str());
+        let quote_trimmed = a.quote.trim();
+        let cfi = if !quote_trimmed.is_empty()
+            && let Ok(sec) = book.get_section(a.section)
+            && let Some(byte_pos) = sec.plain_text.find(quote_trimmed)
+        {
+            let start_char = sec.plain_text[..byte_pos].chars().count();
+            let end_char = start_char + quote_trimmed.chars().count();
+            ebook_rs::Cfi::from_spine_range(a.section, None, start_char, end_char).to_string()
+        } else {
+            cfi_for(a.section)
+        };
+        let selected = (!quote_trimmed.is_empty()).then_some(a.quote.as_str());
         let note = (!a.note.trim().is_empty()).then_some(a.note.as_str());
         mgr.create_highlight(&cfi, hex, selected, note);
     }
@@ -110,6 +202,93 @@ pub fn format_annotations_w3c_json(
     } else {
         mgr.to_w3c_json()
     }
+}
+
+/// Build a CRDT [`ebook_rs::SyncState`] snapshot from `state`.
+pub fn build_sync_state(state: &PersistedState) -> ebook_rs::SyncState {
+    let mut sync = ebook_rs::SyncState::new();
+    let mut path_to_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for r in &state.recent {
+        let book_id = if !r.content_hash.is_empty() {
+            r.content_hash.clone()
+        } else {
+            r.path.clone()
+        };
+        path_to_id.insert(r.path.clone(), book_id.clone());
+        let updated_at_ms = r.opened.parse::<u64>().unwrap_or(0).saturating_mul(1000);
+        let progression = if r.total > 0 {
+            ((r.section as f64 + f64::from(r.scroll_fraction.clamp(0.0, 1.0))) / r.total as f64)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sync.set_position(ebook_rs::ReadingPosition {
+            book_id,
+            spine_index: r.section,
+            char_offset: 0,
+            cfi: r.cfi.clone(),
+            progression,
+            updated_at_ms,
+            device_id: "eParna".into(),
+        });
+    }
+
+    for (path, anns) in &state.annotations {
+        let book_id = path_to_id
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| path.clone());
+        for (idx, a) in anns.iter().enumerate() {
+            let updated_at_ms = a.created.parse::<u64>().unwrap_or(0).saturating_mul(1000);
+            sync.upsert_annotation(ebook_rs::SyncedAnnotation {
+                id: format!("{book_id}:{}:{idx}", a.section),
+                book_id: book_id.clone(),
+                cfi: format!("epubcfi(/6/{}!/4/2/1:0)", (a.section + 1) * 2),
+                quote: a.quote.clone(),
+                note: (!a.note.trim().is_empty()).then(|| a.note.clone()),
+                color: (!a.color.trim().is_empty()).then(|| a.color.clone()),
+                deleted: false,
+                updated_at_ms,
+                device_id: "eParna".into(),
+            });
+        }
+    }
+
+    sync
+}
+
+/// Merge a remote [`ebook_rs::SyncState`] into `state` using LWW CRDT rules,
+/// returning the number of books whose reading position was updated.
+pub fn merge_sync_state(state: &mut PersistedState, remote: &ebook_rs::SyncState) -> usize {
+    let mut local = build_sync_state(state);
+    local.merge(remote);
+
+    let mut updated = 0usize;
+    for r in &mut state.recent {
+        let book_id = if !r.content_hash.is_empty() {
+            r.content_hash.as_str()
+        } else {
+            r.path.as_str()
+        };
+        if let Some(pos) = local.positions.get(book_id) {
+            let local_ts = r.opened.parse::<u64>().unwrap_or(0).saturating_mul(1000);
+            if pos.updated_at_ms > local_ts || (pos.spine_index != r.section && pos.cfi != r.cfi) {
+                if r.total > 0 {
+                    r.section = pos.spine_index.min(r.total.saturating_sub(1));
+                } else {
+                    r.section = pos.spine_index;
+                }
+                if !pos.cfi.is_empty() {
+                    r.cfi = pos.cfi.clone();
+                }
+                r.opened = (pos.updated_at_ms / 1000).to_string();
+                updated += 1;
+            }
+        }
+    }
+    updated
 }
 
 /// Run the lossless EPUB 3 optimizer on a clone of `book` and return the
@@ -234,6 +413,10 @@ pub fn format_book_info(
             book.locations().total_locations
         ));
     }
+    let ade_count = book.ade_page_count();
+    if ade_count > 0 {
+        out.push_str(&format!("ADE synthetic pages: {ade_count}\n"));
+    }
     let total_mins = book.book_reading_time_minutes(None);
     if total_mins > 0.0 {
         let rounded = total_mins.round() as u32;
@@ -279,10 +462,19 @@ pub fn format_book_info(
     }
 
     if !book.media_overlays().is_empty() {
-        out.push_str(&format!(
-            "Audio read-along (SMIL): {} overlay package(s) available\n",
-            book.media_overlays().len()
-        ));
+        if let Some(pkg) = book.media_overlay_for_section(current_section) {
+            let cue_sheet = pkg.to_karaoke_cue_sheet();
+            out.push_str(&format!(
+                "Audio read-along (SMIL): {} overlay package(s) available · section duration {:.1}s\n",
+                book.media_overlays().len(),
+                cue_sheet.total_duration
+            ));
+        } else {
+            out.push_str(&format!(
+                "Audio read-along (SMIL): {} overlay package(s) available\n",
+                book.media_overlays().len()
+            ));
+        }
     }
 
     let a11y = &m.accessibility;
@@ -371,6 +563,9 @@ mod tests {
             kind: "highlight".into(),
             created: "1700000000".into(),
             color: "green".into(),
+            style: String::new(),
+            block_index: None,
+            char_range: None,
         }];
         let md = format_annotations_markdown("Test", "", &items);
         assert!(md.contains("*Section 3 · Highlight · Color: Green · Date: 1700000000*"));
@@ -489,12 +684,130 @@ mod tests {
             kind: "highlight".into(),
             created: "1700000000".into(),
             color: "blue".into(),
+            style: String::new(),
+            block_index: None,
+            char_range: None,
         }];
         let json = format_annotations_w3c_json(&book, &items, &[0]).expect("w3c json");
         assert!(json.contains("http://www.w3.org/ns/anno.jsonld"));
         assert!(json.contains("SpecificResource"));
         assert!(json.contains("\"source\""));
+        assert!(json.contains("TextQuoteSelector"));
+        assert!(json.contains("Sample quote"));
         assert!(json.contains("highlighting"));
         assert!(json.contains("bookmarking"));
+    }
+
+    #[test]
+    fn test_export_book_bytes_with_options() {
+        let epub = ebook_rs::sample_builder::generate_sample_epub().expect("sample epub");
+        let book = ebook_rs::Book::from_bytes(&epub).expect("parse sample epub");
+        let opts = ebook_rs::ConversionOptions::new()
+            .with_title("Custom Export Title")
+            .with_author("Custom Export Author")
+            .with_pdf_page_size(595.0, 842.0)
+            .with_optimize_epub(true);
+
+        let pdf_bytes = export_book_bytes_with_options(&book, Path::new("out.pdf"), &opts)
+            .expect("export pdf with options");
+        assert!(!pdf_bytes.is_empty());
+
+        let epub_bytes = export_book_bytes_with_options(&book, Path::new("out.epub"), &opts)
+            .expect("export epub with options");
+        assert!(!epub_bytes.is_empty());
+        let reparsed = ebook_rs::Book::from_bytes(&epub_bytes).expect("reparse exported epub");
+        assert_eq!(reparsed.metadata().title, "Custom Export Title");
+    }
+
+    #[test]
+    fn test_ebook_rs_021_xray_ade_bionic_and_pipeline() {
+        let epub = ebook_rs::sample_builder::generate_sample_epub().expect("sample epub");
+        let book = ebook_rs::Book::from_bytes(&epub).expect("parse sample epub");
+
+        let xray = format_xray(&book);
+        assert!(!xray.is_empty());
+
+        assert!(book.ade_page_count() > 0);
+        let info = format_book_info(&book, 0, false, None);
+        assert!(info.contains("ADE synthetic pages:"));
+
+        let clean = ebook_rs::sanitize_xhtml(
+            "<p>Hello <script>alert(1)</script>world</p>",
+            &ebook_rs::SanitizeOptions::default(),
+        );
+        assert!(!clean.contains("<script>"));
+        let bionic = ebook_rs::transform_bionic_reading(&clean);
+        assert!(bionic.contains("<b class=\"ebook-bionic\">"));
+
+        let mut pipeline = ebook_rs::TransformPipeline::new();
+        pipeline.add(ebook_rs::SmartTypographyTransform);
+        let opts = ebook_rs::ConversionOptions::default();
+        let pipe_epub =
+            export_book_bytes_with_pipeline(&book, Path::new("out.epub"), &opts, &pipeline)
+                .expect("pipeline epub export");
+        assert!(!pipe_epub.is_empty());
+        let pipe_pdf =
+            export_book_bytes_with_pipeline(&book, Path::new("out.pdf"), &opts, &pipeline)
+                .expect("pipeline pdf export");
+        assert!(!pipe_pdf.is_empty());
+    }
+
+    #[test]
+    fn test_sync_state_crdt_merge_and_cfi_range() {
+        let epub = ebook_rs::sample_builder::generate_sample_epub().expect("sample epub");
+        let book = ebook_rs::Book::from_bytes(&epub).expect("parse sample epub");
+        let sec0 = book.get_section(0).expect("section 0");
+        let phrase = sec0
+            .plain_text
+            .split_whitespace()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let items = vec![Annotation {
+            section: 0,
+            note: String::new(),
+            quote: phrase,
+            kind: "highlight".into(),
+            created: "1700000000".into(),
+            color: "yellow".into(),
+            style: String::new(),
+            block_index: None,
+            char_range: None,
+        }];
+        let json = format_annotations_w3c_json(&book, &items, &[]).expect("w3c json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        let cfi_val = parsed[0]["target"]["selector"][0]["value"]
+            .as_str()
+            .expect("cfi value");
+        let parsed_cfi = ebook_rs::Cfi::parse(cfi_val).expect("parse cfi");
+        assert!(parsed_cfi.is_range(), "expected range CFI, got {cfi_val}");
+
+        let mut state = PersistedState::default();
+        state.recent.push(RecentBook {
+            path: "/books/novel.epub".into(),
+            title: "Novel".into(),
+            section: 1,
+            opened: "100".into(),
+            content_hash: "hash-abc".into(),
+            total: 10,
+            ..Default::default()
+        });
+        let mut remote = ebook_rs::SyncState::new();
+        remote.set_position(ebook_rs::ReadingPosition {
+            book_id: "hash-abc".into(),
+            spine_index: 5,
+            char_offset: 0,
+            cfi: "epubcfi(/6/12!/4/2/1:0)".into(),
+            progression: 0.5,
+            updated_at_ms: 200_000,
+            device_id: "tablet".into(),
+        });
+        let encoded = serde_json::to_string(&remote).expect("serialize sync");
+        let decoded: ebook_rs::SyncState =
+            serde_json::from_str(&encoded).expect("deserialize sync");
+        let updated = merge_sync_state(&mut state, &decoded);
+        assert_eq!(updated, 1);
+        assert_eq!(state.recent[0].section, 5);
+        assert_eq!(state.recent[0].cfi, "epubcfi(/6/12!/4/2/1:0)");
     }
 }

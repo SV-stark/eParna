@@ -119,8 +119,17 @@ pub fn scan_folder_books(
         if existing_paths.contains(&key) {
             continue;
         }
-        if let Ok(book) = open_book_path(&p) {
-            let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let is_epub = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
+        let book_res = if file_size > 32 * 1024 * 1024 && is_epub {
+            ebook_rs::Book::from_file_lazy(&p).or_else(|_| open_book_path(&p))
+        } else {
+            open_book_path(&p)
+        };
+        if let Ok(book) = book_res {
             let content_hash = if file_size <= 32 * 1024 * 1024 {
                 book.fingerprint().content_hash
             } else {
@@ -196,10 +205,6 @@ pub fn book_subtitle(r: &RecentBook) -> String {
         (true, false) => r.format.clone(),
         (true, true) => String::new(),
     }
-}
-
-pub fn star_label(favorite: bool) -> &'static str {
-    if favorite { "\u{2605}" } else { "\u{2606}" }
 }
 
 pub fn cover_for(covers: &HashMap<String, String>, r: &RecentBook) -> Option<String> {

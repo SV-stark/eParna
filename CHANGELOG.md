@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-05
+
+### Added
+- **Foliate-Level Custom GPUI Renderer (`src/css_cascade.rs`, `src/renderer.rs`, `src/main.rs`, `src/models.rs`)**:
+  - **True Paginated Spread Engine & Widow/Orphan Control**: `PreparedDom::paginate` and `render_page` slice chapters into exact viewport-height pages (1-up and 2-up spreads), splitting `EbookTextBlock` cleanly with `>= 2`-line widow/orphan protection and heading keep-with-next; added a `Reading mode` (`Scroll` / `Paginated`) toggle in the Typography popover.
+  - **Book-Grade Typography**: Added `Justify` alignment option, language-aware soft hyphenation (`insert_soft_hyphens`), embedded publisher `.ttf`/`.otf` font loading via `cx.text_system().add_fonts(...)`, optical `<sup>`/`<sub>`, `<ruby>`/`<rt>` furigana, `font-variant: small-caps`, and Drop Caps (`dropcap` / `drop-cap` / `first-letter` / `lettrine`).
+  - **Stronger CSS Cascade & Floats**: Added `CssRuleSet` (`<style>` extraction with descendant, `>`, `+`, `:first-child`, and specificity ordering) and `float: left/right` figure/image pairing.
+  - **Anchored Overlays, Exact Range Highlights & Styles**: Added exact `(block_index, char_range)` annotation matching, `"highlight"` (fill) / `"underline"` / `"squiggly"` (`UnderlineStyle { wavy: true }`) styles, cursor-anchored floating selection toolbar (`Fill` / `Line` / `Wave`), and inline anchored footnote popover.
+  - **Rich Content (Inline SVG, MathML, FXL & Live TTS Sync)**: Direct `<svg>` rendering (`ImageFormat::Svg`), MathML layout (`<mfrac>`, `<msup>`, `<msub>`, `<msubsup>`, `<msqrt>`, `<mi>`, `<mn>`, `<mo>`), fixed-layout (FXL) viewport aspect-ratio scaling, and live TTS snippet highlighting.
+  - **Frame-Time & Memory Polish**: Viewport virtualization (`PreparedDom::render_virtualized`) for `> 80`-block chapters and background pre-warming of `section + 1` (DOM + data-URI images).
+- **`ebook-rs 0.21.0` Reader Features (`src/main.rs`, `src/export.rs`, `src/models.rs`)**:
+  - Added X-Ray modal (`XRayIndex`), ADE page-map display (`AdePageEntry`), `BookPool` caching, CRDT `SyncState` merge, `DictionaryRegistry`, `Cfi::from_spine_range`, and Bionic Reading toggle.
+
+### Changed & Improved
+- Upgraded `ebook-rs` to `0.21.0`, `gpui-kit` to `0.12.0`, `gpui-fast` to `0.1.20`, `rfd` to `0.18.0`, updated `rust-version` to `1.92`, and refreshed the dependency lockfile.
+
 ## [0.9.3] - 2026-11-27
 
 ### Added

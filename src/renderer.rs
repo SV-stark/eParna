@@ -1,3 +1,7 @@
+use crate::css_cascade::{
+    CssRuleSet, ElemSnap, extract_style_blocks, insert_soft_hyphens, serialize_dom_node_xml,
+    to_subscript, to_superscript,
+};
 use crate::models::Annotation;
 use crate::ui_helpers::{ThemePalette, highlight_swatch_color};
 use base64::Engine as _;
@@ -12,6 +16,21 @@ use std::sync::{Arc, Mutex};
 
 pub type LinkClickCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
 pub type ImageCache = Arc<Mutex<HashMap<String, Arc<Image>>>>;
+pub type SelectionAnchorSlot = Arc<Mutex<Option<SelectionAnchor>>>;
+pub type LinkPosSlot = Arc<Mutex<Option<Point<Pixels>>>>;
+
+#[derive(Clone, Debug)]
+pub struct SelectionAnchor {
+    pub bounds: Bounds<Pixels>,
+    pub block_index: usize,
+    pub char_range: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatDir {
+    Left,
+    Right,
+}
 
 /// Render configuration for a single reading column.
 pub struct RenderConfig<'a> {
@@ -24,11 +43,16 @@ pub struct RenderConfig<'a> {
     pub font_family: &'a str,
     pub text_align: &'a str,
     pub rtl_mode: bool,
+    pub hyphenation: bool,
+    pub book_lang: &'a str,
     pub column_px: f32,
     pub annotations: &'a [Annotation],
     pub active_search: Option<&'a str>,
+    pub tts_highlight: Option<&'a str>,
     pub image_cache: &'a ImageCache,
     pub on_link_click: LinkClickCallback,
+    pub selection_anchor: &'a SelectionAnchorSlot,
+    pub last_link_pos: &'a LinkPosSlot,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -44,6 +68,7 @@ pub struct CssBoxStyle {
     pub text_align: Option<TextAlign>,
     pub underline: bool,
     pub line_through: bool,
+    pub small_caps: bool,
     pub text_transform: Option<TextTransform>,
     pub text_indent_px: Option<f32>,
     pub line_height_px: Option<f32>,
@@ -60,6 +85,9 @@ pub struct CssBoxStyle {
     pub max_width_px: Option<f32>,
     pub height_px: Option<f32>,
     pub rtl: Option<bool>,
+    pub float_dir: Option<FloatDir>,
+    pub drop_cap: bool,
+    pub keep_with_next: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +109,7 @@ impl CssBoxStyle {
             text_align: self.text_align,
             underline: self.underline,
             line_through: self.line_through,
+            small_caps: self.small_caps,
             text_transform: self.text_transform,
             line_height_px: self.line_height_px,
             rtl: self.rtl,
@@ -526,16 +555,33 @@ fn apply_inline_css(
                     style.rtl = Some(false);
                 }
             }
+            "font-variant" => {
+                if val.to_ascii_lowercase().contains("small-caps") {
+                    style.small_caps = true;
+                }
+            }
+            "float" => match val.to_ascii_lowercase().as_str() {
+                "left" => style.float_dir = Some(FloatDir::Left),
+                "right" => style.float_dir = Some(FloatDir::Right),
+                "none" => style.float_dir = None,
+                _ => {}
+            },
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_node_style<K, V, S>(
     tag: &str,
     attrs: &HashMap<K, V, S>,
     parent: &CssBoxStyle,
     cfg: &RenderConfig<'_>,
+    css_rules: &CssRuleSet,
+    ancestors: &[ElemSnap],
+    prev_sibling: Option<&ElemSnap>,
+    current_snap: &ElemSnap,
+    is_first_child: bool,
 ) -> CssBoxStyle
 where
     K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
@@ -552,36 +598,42 @@ where
             style.font_weight = Some(FontWeight::BOLD);
             style.margin[0] = Some(base_fs * 0.8);
             style.margin[2] = Some(base_fs * 0.45);
+            style.keep_with_next = true;
         }
         "h2" => {
             style.font_size_px = Some(base_fs * 1.55);
             style.font_weight = Some(FontWeight::BOLD);
             style.margin[0] = Some(base_fs * 0.7);
             style.margin[2] = Some(base_fs * 0.4);
+            style.keep_with_next = true;
         }
         "h3" => {
             style.font_size_px = Some(base_fs * 1.3);
             style.font_weight = Some(FontWeight::BOLD);
             style.margin[0] = Some(base_fs * 0.6);
             style.margin[2] = Some(base_fs * 0.35);
+            style.keep_with_next = true;
         }
         "h4" => {
             style.font_size_px = Some(base_fs * 1.15);
             style.font_weight = Some(FontWeight::SEMIBOLD);
             style.margin[0] = Some(base_fs * 0.5);
             style.margin[2] = Some(base_fs * 0.3);
+            style.keep_with_next = true;
         }
         "h5" => {
             style.font_size_px = Some(base_fs * 1.0);
             style.font_weight = Some(FontWeight::SEMIBOLD);
             style.margin[0] = Some(base_fs * 0.4);
             style.margin[2] = Some(base_fs * 0.25);
+            style.keep_with_next = true;
         }
         "h6" => {
             style.font_size_px = Some(base_fs * 0.9);
             style.font_weight = Some(FontWeight::SEMIBOLD);
             style.margin[0] = Some(base_fs * 0.35);
             style.margin[2] = Some(base_fs * 0.2);
+            style.keep_with_next = true;
         }
         "p" => {
             style.margin[2] = Some(base_fs * 0.65);
@@ -598,7 +650,7 @@ where
             style.border_colors = [None, None, None, Some(cfg.palette.border)];
         }
         "pre" => {
-            style.font_family = Some("Consolas".to_string());
+            style.font_family = Some(resolve_font_family("monospace"));
             style.font_size_px = Some((base_fs * 0.88).max(11.0));
             style.background_color = Some(cfg.palette.surface);
             style.padding = [Some(10.0), Some(12.0), Some(10.0), Some(12.0)];
@@ -618,7 +670,7 @@ where
             style.line_through = true;
         }
         "code" | "kbd" | "samp" | "tt" => {
-            style.font_family = Some("Consolas".to_string());
+            style.font_family = Some(resolve_font_family("monospace"));
             style.background_color = Some(cfg.palette.surface);
         }
         "small" | "sub" | "sup" => {
@@ -699,6 +751,28 @@ where
             "left" | "justify" => Some(TextAlign::Left),
             _ => style.text_align,
         };
+    }
+
+    if current_snap.classes.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "dropcap" | "drop-cap" | "first-letter" | "lettrine"
+        )
+    }) {
+        style.drop_cap = true;
+    }
+
+    let cascade_css =
+        css_rules.matching_declarations(ancestors, prev_sibling, current_snap, is_first_child);
+    if !cascade_css.is_empty() {
+        apply_inline_css(
+            &mut style,
+            &cascade_css,
+            base_fs,
+            cfg.column_px,
+            cfg.theme,
+            &cfg.palette,
+        );
     }
 
     if let Some(inline_css) = attrs.get("style").map(AsRef::as_ref) {
@@ -881,7 +955,15 @@ struct InlineFlow {
 }
 
 impl InlineFlow {
-    fn push_text(&mut self, raw: &str, style: &CssBoxStyle, preserve_ws: bool, link: Option<&str>) {
+    fn push_text(
+        &mut self,
+        raw: &str,
+        style: &CssBoxStyle,
+        preserve_ws: bool,
+        link: Option<&str>,
+        hyphenate: bool,
+        book_lang: &str,
+    ) {
         let decoded = decode_html_entities(raw);
         let normalized = if preserve_ws {
             decoded
@@ -893,7 +975,13 @@ impl InlineFlow {
                 collapsed
             }
         };
-        let transformed = transform_text(&normalized, style.text_transform);
+        let mut transformed = transform_text(&normalized, style.text_transform);
+        if style.small_caps {
+            transformed = transformed.to_uppercase();
+        }
+        if hyphenate && !preserve_ws {
+            transformed = insert_soft_hyphens(&transformed, book_lang);
+        }
         if transformed.is_empty() {
             return;
         }
@@ -1130,12 +1218,15 @@ pub fn decode_data_uri_image(src: &str, cache: &ImageCache) -> Option<Arc<Image>
 /// Selectable, link-aware GPUI text block that participates in window-wide `TextSelection`.
 struct EbookTextBlock {
     id: ElementId,
+    block_index: usize,
     text: SharedString,
     styled_text: StyledText,
     document_order: u64,
     text_style: TextStyleRefinement,
     links: Arc<Vec<(Range<usize>, String)>>,
     on_link_click: LinkClickCallback,
+    selection_anchor: SelectionAnchorSlot,
+    last_link_pos: LinkPosSlot,
 }
 
 struct RetainedBlockState {
@@ -1252,6 +1343,21 @@ impl Element for EbookTextBlock {
                 continue;
             };
             let lh = layout.line_height();
+            let sel_rect = if start.y == end.y {
+                Bounds::from_corners(start, Point::new(end.x, end.y + lh))
+            } else {
+                Bounds::from_corners(
+                    Point::new(layout_bounds.left(), start.y),
+                    Point::new(layout_bounds.right(), end.y + lh),
+                )
+            };
+            if let Ok(mut slot) = self.selection_anchor.lock() {
+                *slot = Some(SelectionAnchor {
+                    bounds: sel_rect,
+                    block_index: self.block_index,
+                    char_range: range.clone(),
+                });
+            }
             if start.y == end.y {
                 window.paint_quad(PaintQuad {
                     bounds: Bounds::from_corners(start, Point::new(end.x, end.y + lh)),
@@ -1332,6 +1438,7 @@ impl Element for EbookTextBlock {
 
             window.on_mouse_event({
                 let mouse_down_pos = mouse_down_pos.clone();
+                let last_link_pos = self.last_link_pos.clone();
                 move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
@@ -1344,6 +1451,9 @@ impl Element for EbookTextBlock {
                             && let Ok(idx) = layout_for_click.index_for_position(event.position)
                             && let Some((_, href)) = links.iter().find(|(r, _)| r.contains(&idx))
                         {
+                            if let Ok(mut slot) = last_link_pos.lock() {
+                                *slot = Some(event.position);
+                            }
                             on_click(href, window, cx);
                         }
                     }
@@ -1353,9 +1463,899 @@ impl Element for EbookTextBlock {
     }
 }
 
+/// Pre-computed, frame-reusable display representation of a rendered ebook section.
+/// Building this once per `(section, render settings)` avoids re-walking the DOM,
+/// re-parsing inline CSS, and re-scanning annotations/search terms on every frame.
+#[derive(Clone)]
+pub struct PreparedDom {
+    nodes: Vec<PreparedNode>,
+}
+
+#[derive(Clone)]
+enum PreparedMath {
+    Token(String, bool),
+    Row(Vec<PreparedMath>),
+    Frac {
+        num: Box<PreparedMath>,
+        den: Box<PreparedMath>,
+    },
+    Script {
+        base: Box<PreparedMath>,
+        sup: Option<Box<PreparedMath>>,
+        sub: Option<Box<PreparedMath>>,
+    },
+    Sqrt(Box<PreparedMath>),
+}
+
+#[derive(Clone)]
+enum PreparedNode {
+    Text(PreparedTextBlock),
+    Hr {
+        height: f32,
+        color: Hsla,
+    },
+    Image {
+        id: ElementId,
+        image: Arc<Image>,
+        max_w: f32,
+        width: Option<f32>,
+        height: Option<f32>,
+        align: Option<TextAlign>,
+        href: String,
+    },
+    Svg {
+        id: ElementId,
+        image: Arc<Image>,
+        max_w: f32,
+        height: Option<f32>,
+        align: Option<TextAlign>,
+    },
+    Math {
+        expr: PreparedMath,
+        font_size: f32,
+        color: Hsla,
+    },
+    DropCap {
+        initial: String,
+        initial_color: Hsla,
+        initial_font: SharedString,
+        base_fs: f32,
+        body: PreparedTextBlock,
+    },
+    Floated {
+        float_dir: FloatDir,
+        media: Box<PreparedNode>,
+        beside: Vec<PreparedNode>,
+    },
+    Box {
+        style: CssBoxStyle,
+        children: Vec<PreparedNode>,
+    },
+    List {
+        style: CssBoxStyle,
+        items: Vec<PreparedListItem>,
+    },
+    Table {
+        style: CssBoxStyle,
+        rows: Vec<Vec<PreparedTableCell>>,
+    },
+}
+
+#[derive(Clone)]
+struct PreparedTextBlock {
+    id: ElementId,
+    block_index: usize,
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    document_order: u64,
+    text_style: TextStyleRefinement,
+    links: Arc<Vec<(Range<usize>, String)>>,
+    keep_with_next: bool,
+}
+
+#[derive(Clone)]
+struct PreparedListItem {
+    style: CssBoxStyle,
+    marker: String,
+    marker_fs: f32,
+    marker_color: Hsla,
+    children: Vec<PreparedNode>,
+}
+
+#[derive(Clone)]
+struct PreparedTableCell {
+    style: CssBoxStyle,
+    colspan: u32,
+    children: Vec<PreparedNode>,
+}
+
+fn estimate_text_lines(b: &PreparedTextBlock, column_px: f32) -> usize {
+    let fs: f32 = b
+        .text_style
+        .font_size
+        .and_then(|v| match v {
+            AbsoluteLength::Pixels(p) => Some(p.into()),
+            _ => None,
+        })
+        .unwrap_or(16.0);
+    let avg_char_w = (fs * 0.52).max(5.0);
+    let chars_per_line = (column_px / avg_char_w).max(16.0);
+    let mut lines = 0usize;
+    for seg in b.text.split('\n') {
+        let len = seg.chars().count().max(1) as f32;
+        lines += (len / chars_per_line).ceil() as usize;
+    }
+    lines.max(1)
+}
+
+fn estimate_node_height(node: &PreparedNode, column_px: f32) -> f32 {
+    match node {
+        PreparedNode::Text(b) => {
+            let lh: f32 = b
+                .text_style
+                .line_height
+                .and_then(|v| match v {
+                    DefiniteLength::Absolute(AbsoluteLength::Pixels(p)) => Some(p.into()),
+                    _ => None,
+                })
+                .unwrap_or(24.0);
+            estimate_text_lines(b, column_px) as f32 * lh + 6.0
+        }
+        PreparedNode::Hr { height, .. } => *height + 24.0,
+        PreparedNode::Image { height, max_w, .. } | PreparedNode::Svg { height, max_w, .. } => {
+            height.unwrap_or_else(|| (*max_w * 0.65).min(340.0)) + 16.0
+        }
+        PreparedNode::Math { font_size, .. } => *font_size * 2.4 + 12.0,
+        PreparedNode::DropCap { body, base_fs, .. } => estimate_node_height(
+            &PreparedNode::Text(body.clone()),
+            column_px - *base_fs * 2.2,
+        )
+        .max(*base_fs * 3.0),
+        PreparedNode::Floated { media, beside, .. } => {
+            let mh = estimate_node_height(media, column_px * 0.45);
+            let bh: f32 = beside
+                .iter()
+                .map(|n| estimate_node_height(n, column_px * 0.55))
+                .sum();
+            mh.max(bh) + 12.0
+        }
+        PreparedNode::Box { style, children } => {
+            let mut h: f32 = children
+                .iter()
+                .map(|c| estimate_node_height(c, column_px))
+                .sum();
+            h += style.margin[0].unwrap_or(0.0)
+                + style.margin[2].unwrap_or(0.0)
+                + style.padding[0].unwrap_or(0.0)
+                + style.padding[2].unwrap_or(0.0);
+            h.max(12.0)
+        }
+        PreparedNode::List { items, .. } => {
+            items
+                .iter()
+                .map(|it| {
+                    it.children
+                        .iter()
+                        .map(|c| estimate_node_height(c, column_px - 24.0))
+                        .sum::<f32>()
+                        .max(22.0)
+                })
+                .sum::<f32>()
+                + 12.0
+        }
+        PreparedNode::Table { rows, .. } => (rows.len() as f32 * 34.0) + 16.0,
+    }
+}
+
+fn node_keep_with_next(node: &PreparedNode) -> bool {
+    match node {
+        PreparedNode::Text(b) => b.keep_with_next,
+        PreparedNode::Box {
+            style, children, ..
+        } => style.keep_with_next || (children.len() == 1 && node_keep_with_next(&children[0])),
+        _ => false,
+    }
+}
+
+fn split_text_block(
+    b: &PreparedTextBlock,
+    keep_lines: usize,
+    column_px: f32,
+) -> Option<(PreparedTextBlock, PreparedTextBlock)> {
+    let total_lines = estimate_text_lines(b, column_px);
+    if total_lines < 4 || keep_lines < 2 || total_lines.saturating_sub(keep_lines) < 2 {
+        return None;
+    }
+    let ratio = (keep_lines as f32 / total_lines as f32).clamp(0.15, 0.85);
+    let total_chars = b.text.chars().count();
+    let target_chars =
+        ((total_chars as f32 * ratio) as usize).clamp(1, total_chars.saturating_sub(1));
+    let raw = b.text.as_ref();
+    let approx_byte = raw
+        .char_indices()
+        .nth(target_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(raw.len());
+    let split_at = raw[..approx_byte].rfind(char::is_whitespace).or_else(|| {
+        raw[approx_byte..]
+            .find(char::is_whitespace)
+            .map(|o| approx_byte + o)
+    })?;
+    if split_at == 0 || split_at >= raw.len() {
+        return None;
+    }
+    let head_str = raw[..split_at].trim_end().to_string();
+    let tail_raw = &raw[split_at..];
+    let tail_trim = tail_raw.trim_start();
+    let tail_offset = split_at + (tail_raw.len() - tail_trim.len());
+    if head_str.is_empty() || tail_trim.is_empty() {
+        return None;
+    }
+
+    let mut head_hl = Vec::new();
+    let mut tail_hl = Vec::new();
+    for (r, hs) in &b.highlights {
+        if r.start < head_str.len() {
+            head_hl.push((r.start..r.end.min(head_str.len()), *hs));
+        }
+        if r.end > tail_offset {
+            tail_hl.push((
+                r.start.saturating_sub(tail_offset)..(r.end - tail_offset),
+                *hs,
+            ));
+        }
+    }
+    let mut head_links = Vec::new();
+    let mut tail_links = Vec::new();
+    for (r, href) in b.links.iter() {
+        if r.start < head_str.len() {
+            head_links.push((r.start..r.end.min(head_str.len()), href.clone()));
+        }
+        if r.end > tail_offset {
+            tail_links.push((
+                r.start.saturating_sub(tail_offset)..(r.end - tail_offset),
+                href.clone(),
+            ));
+        }
+    }
+
+    let head = PreparedTextBlock {
+        id: ElementId::Name(format!("{}-p1", b.id).into()),
+        block_index: b.block_index,
+        text: head_str.into(),
+        highlights: head_hl,
+        document_order: b.document_order,
+        text_style: b.text_style.clone(),
+        links: Arc::new(head_links),
+        keep_with_next: false,
+    };
+    let tail = PreparedTextBlock {
+        id: ElementId::Name(format!("{}-p2", b.id).into()),
+        block_index: b.block_index,
+        text: tail_trim.to_string().into(),
+        highlights: tail_hl,
+        document_order: b.document_order + 1,
+        text_style: b.text_style.clone(),
+        links: Arc::new(tail_links),
+        keep_with_next: b.keep_with_next,
+    };
+    Some((head, tail))
+}
+
+fn flatten_for_pagination(nodes: &[PreparedNode], out: &mut Vec<PreparedNode>) {
+    for n in nodes {
+        match n {
+            PreparedNode::Box {
+                style, children, ..
+            } if style.background_color.is_none()
+                && !style.border_widths.iter().any(|&w| w > 0.0)
+                && style.padding.iter().all(Option::is_none) =>
+            {
+                flatten_for_pagination(children, out);
+            }
+            _ => out.push(n.clone()),
+        }
+    }
+}
+
+impl PreparedDom {
+    /// Walk `dom` once under `cfg` and produce a reusable `PreparedDom`.
+    pub fn build(dom: &EbookDomTree, cfg: &RenderConfig<'_>) -> Self {
+        let root_style = CssBoxStyle {
+            color: Some(cfg.palette.fg),
+            font_size_px: Some(cfg.base_font_size),
+            font_family: None,
+            line_height_px: Some(cfg.base_font_size * cfg.line_height),
+            rtl: Some(cfg.rtl_mode),
+            ..Default::default()
+        };
+        let raw_css = extract_style_blocks(&dom.root_nodes);
+        let css_rules = CssRuleSet::parse(&raw_css);
+        let mut walker = DomWalker {
+            cfg,
+            css_rules,
+            resolved_base_font: resolve_font_family(cfg.font_family).into(),
+            block_seq: 0,
+            text_block_seq: 0,
+            ancestors: Vec::new(),
+        };
+        let nodes = walker.render_nodes_into_container(&dom.root_nodes, &root_style, false, None);
+        Self { nodes }
+    }
+
+    /// Materialize this `PreparedDom` into a GPUI `AnyElement` tree for the current frame.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn render(
+        &self,
+        palette: &ThemePalette,
+        on_link_click: &LinkClickCallback,
+        selection_anchor: &SelectionAnchorSlot,
+        last_link_pos: &LinkPosSlot,
+    ) -> AnyElement {
+        let children: Vec<AnyElement> = self
+            .nodes
+            .iter()
+            .map(|n| n.to_element(palette, on_link_click, selection_anchor, last_link_pos))
+            .collect();
+        v_flex().w_full().children(children).into_any_element()
+    }
+
+    /// Split top-level blocks into exact viewport-height pages with widow/orphan
+    /// and heading keep-with-next protection.
+    fn paginate(&self, column_px: f32, page_height_px: f32) -> Vec<Vec<PreparedNode>> {
+        let max_h = page_height_px.max(160.0);
+        let mut flat = Vec::new();
+        flatten_for_pagination(&self.nodes, &mut flat);
+        if flat.is_empty() {
+            return vec![Vec::new()];
+        }
+
+        let mut pages: Vec<Vec<PreparedNode>> = Vec::new();
+        let mut cur_page: Vec<PreparedNode> = Vec::new();
+        let mut cur_h = 0.0f32;
+
+        let mut i = 0usize;
+        while i < flat.len() {
+            let node = flat[i].clone();
+            let nh = estimate_node_height(&node, column_px);
+
+            if !cur_page.is_empty()
+                && node_keep_with_next(&node)
+                && i + 1 < flat.len()
+                && cur_h + nh + 48.0 > max_h
+            {
+                pages.push(std::mem::take(&mut cur_page));
+                cur_h = 0.0;
+            }
+
+            if cur_h + nh <= max_h || cur_page.is_empty() {
+                if nh > max_h
+                    && let PreparedNode::Text(ref tb) = node
+                {
+                    let lh: f32 = tb
+                        .text_style
+                        .line_height
+                        .and_then(|v| match v {
+                            DefiniteLength::Absolute(AbsoluteLength::Pixels(p)) => Some(p.into()),
+                            _ => None,
+                        })
+                        .unwrap_or(24.0);
+                    let fit_lines = ((max_h / lh).floor() as usize).max(2);
+                    if let Some((head, tail)) = split_text_block(tb, fit_lines, column_px) {
+                        cur_page.push(PreparedNode::Text(head));
+                        pages.push(std::mem::take(&mut cur_page));
+                        cur_h = 0.0;
+                        flat[i] = PreparedNode::Text(tail);
+                        continue;
+                    }
+                }
+                cur_page.push(node);
+                cur_h += nh;
+                i += 1;
+            } else {
+                // Try splitting a multi-line paragraph across the page boundary (>=2 lines each side)
+                let rem_h = max_h - cur_h;
+                if let PreparedNode::Text(ref tb) = node {
+                    let lh: f32 = tb
+                        .text_style
+                        .line_height
+                        .and_then(|v| match v {
+                            DefiniteLength::Absolute(AbsoluteLength::Pixels(p)) => Some(p.into()),
+                            _ => None,
+                        })
+                        .unwrap_or(24.0);
+                    let fit_lines = (rem_h / lh).floor() as usize;
+                    if let Some((head, tail)) = split_text_block(tb, fit_lines, column_px) {
+                        cur_page.push(PreparedNode::Text(head));
+                        pages.push(std::mem::take(&mut cur_page));
+                        cur_h = 0.0;
+                        flat[i] = PreparedNode::Text(tail);
+                        continue;
+                    }
+                }
+                pages.push(std::mem::take(&mut cur_page));
+                cur_h = 0.0;
+            }
+        }
+        if !cur_page.is_empty() || pages.is_empty() {
+            pages.push(cur_page);
+        }
+        pages
+    }
+
+    /// Render a single page from `paginate`, returning `(element, total_pages)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page(
+        &self,
+        page_idx: usize,
+        column_px: f32,
+        page_height_px: f32,
+        palette: &ThemePalette,
+        on_link_click: &LinkClickCallback,
+        selection_anchor: &SelectionAnchorSlot,
+        last_link_pos: &LinkPosSlot,
+    ) -> (AnyElement, usize) {
+        let pages = self.paginate(column_px, page_height_px);
+        let total = pages.len().max(1);
+        let idx = page_idx.min(total - 1);
+        let children: Vec<AnyElement> = pages[idx]
+            .iter()
+            .map(|n| n.to_element(palette, on_link_click, selection_anchor, last_link_pos))
+            .collect();
+        (
+            v_flex().w_full().children(children).into_any_element(),
+            total,
+        )
+    }
+
+    /// Render scrolled content with viewport virtualization for large chapters (`> 80` blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_virtualized(
+        &self,
+        scroll_y: f32,
+        viewport_h: f32,
+        column_px: f32,
+        palette: &ThemePalette,
+        on_link_click: &LinkClickCallback,
+        selection_anchor: &SelectionAnchorSlot,
+        last_link_pos: &LinkPosSlot,
+    ) -> AnyElement {
+        if self.nodes.len() <= 80 {
+            return self.render(palette, on_link_click, selection_anchor, last_link_pos);
+        }
+        let overscan = (viewport_h * 0.75).max(320.0);
+        let vis_top = (scroll_y - overscan).max(0.0);
+        let vis_bot = scroll_y + viewport_h.max(400.0) + overscan;
+
+        let mut y = 0.0f32;
+        let mut top_spacer = 0.0f32;
+        let mut bottom_spacer = 0.0f32;
+        let mut visible: Vec<AnyElement> = Vec::new();
+        let mut started = false;
+
+        for node in &self.nodes {
+            let h = estimate_node_height(node, column_px);
+            let node_bot = y + h;
+            if node_bot < vis_top {
+                top_spacer += h;
+            } else if y > vis_bot {
+                bottom_spacer += h;
+            } else {
+                started = true;
+                visible.push(node.to_element(
+                    palette,
+                    on_link_click,
+                    selection_anchor,
+                    last_link_pos,
+                ));
+            }
+            y = node_bot;
+        }
+        if !started && !self.nodes.is_empty() {
+            top_spacer = 0.0;
+            bottom_spacer = 0.0;
+            visible.push(self.nodes[0].to_element(
+                palette,
+                on_link_click,
+                selection_anchor,
+                last_link_pos,
+            ));
+        }
+        let mut col = v_flex().w_full();
+        if top_spacer > 0.5 {
+            col = col.child(div().w_full().h(px(top_spacer)));
+        }
+        col = col.children(visible);
+        if bottom_spacer > 0.5 {
+            col = col.child(div().w_full().h(px(bottom_spacer)));
+        }
+        col.into_any_element()
+    }
+}
+
+fn render_math_expr(expr: &PreparedMath, fs: f32, color: Hsla) -> AnyElement {
+    match expr {
+        PreparedMath::Token(t, italic) => {
+            let mut d = div().text_size(px(fs)).text_color(color);
+            if *italic {
+                d = d.italic();
+            }
+            d.child(t.clone()).into_any_element()
+        }
+        PreparedMath::Row(items) => h_flex()
+            .items_center()
+            .gap_0p5()
+            .children(items.iter().map(|c| render_math_expr(c, fs, color)))
+            .into_any_element(),
+        PreparedMath::Frac { num, den } => v_flex()
+            .items_center()
+            .px_1()
+            .child(render_math_expr(num, (fs * 0.85).max(10.0), color))
+            .child(div().w_full().h(px(1.0)).bg(color))
+            .child(render_math_expr(den, (fs * 0.85).max(10.0), color))
+            .into_any_element(),
+        PreparedMath::Script { base, sup, sub } => {
+            let mut row = h_flex()
+                .items_center()
+                .child(render_math_expr(base, fs, color));
+            let script_fs = (fs * 0.72).max(9.0);
+            let mut scripts = v_flex().justify_between();
+            if let Some(s) = sup {
+                scripts = scripts.child(render_math_expr(s, script_fs, color));
+            }
+            if let Some(s) = sub {
+                scripts = scripts.child(render_math_expr(s, script_fs, color));
+            }
+            row = row.child(scripts);
+            row.into_any_element()
+        }
+        PreparedMath::Sqrt(inner) => h_flex()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(fs * 1.1))
+                    .text_color(color)
+                    .child("\u{221A}"),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(color)
+                    .pt_0p5()
+                    .px_0p5()
+                    .child(render_math_expr(inner, fs, color)),
+            )
+            .into_any_element(),
+    }
+}
+
+impl PreparedNode {
+    fn to_element(
+        &self,
+        palette: &ThemePalette,
+        on_link_click: &LinkClickCallback,
+        selection_anchor: &SelectionAnchorSlot,
+        last_link_pos: &LinkPosSlot,
+    ) -> AnyElement {
+        match self {
+            PreparedNode::Text(b) => {
+                let styled_text = if b.highlights.is_empty() {
+                    StyledText::new(b.text.clone())
+                } else {
+                    StyledText::new(b.text.clone()).with_highlights(b.highlights.clone())
+                };
+                EbookTextBlock {
+                    id: b.id.clone(),
+                    block_index: b.block_index,
+                    text: b.text.clone(),
+                    styled_text,
+                    document_order: b.document_order,
+                    text_style: b.text_style.clone(),
+                    links: b.links.clone(),
+                    on_link_click: on_link_click.clone(),
+                    selection_anchor: selection_anchor.clone(),
+                    last_link_pos: last_link_pos.clone(),
+                }
+                .into_any_element()
+            }
+            PreparedNode::Hr { height, color } => div()
+                .w_full()
+                .h(px(*height))
+                .my_3()
+                .bg(*color)
+                .into_any_element(),
+            PreparedNode::Image {
+                id,
+                image,
+                max_w,
+                width,
+                height,
+                align,
+                href,
+            } => {
+                let mut im = img(ImageSource::Image(image.clone()))
+                    .max_w(px(*max_w))
+                    .object_fit(ObjectFit::ScaleDown);
+                if let Some(w) = width {
+                    im = im.w(px(*w));
+                }
+                if let Some(h) = height {
+                    im = im.h(px(*h));
+                }
+                let on_click = on_link_click.clone();
+                let href = href.clone();
+                let mut wrapper = h_flex().w_full().my_2();
+                wrapper = match align {
+                    Some(TextAlign::Center) => wrapper.justify_center(),
+                    Some(TextAlign::Right) => wrapper.justify_end(),
+                    Some(TextAlign::Left) => wrapper.justify_start(),
+                    _ => wrapper.justify_center(),
+                };
+                let clickable = div()
+                    .id(id.clone())
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_click(&href, window, cx))
+                    .child(im);
+                wrapper.child(clickable).into_any_element()
+            }
+            PreparedNode::Svg {
+                id,
+                image,
+                max_w,
+                height,
+                align,
+            } => {
+                let mut im = img(ImageSource::Image(image.clone()))
+                    .max_w(px(*max_w))
+                    .object_fit(ObjectFit::ScaleDown);
+                if let Some(h) = height {
+                    im = im.h(px(*h));
+                }
+                let mut wrapper = h_flex().id(id.clone()).w_full().my_2();
+                wrapper = match align {
+                    Some(TextAlign::Right) => wrapper.justify_end(),
+                    Some(TextAlign::Left) => wrapper.justify_start(),
+                    _ => wrapper.justify_center(),
+                };
+                wrapper.child(im).into_any_element()
+            }
+            PreparedNode::Math {
+                expr,
+                font_size,
+                color,
+            } => h_flex()
+                .my_1()
+                .items_center()
+                .child(render_math_expr(expr, *font_size, *color))
+                .into_any_element(),
+            PreparedNode::DropCap {
+                initial,
+                initial_color,
+                initial_font,
+                base_fs,
+                body,
+            } => {
+                let cap_fs = *base_fs * 2.85;
+                let cap_el = div()
+                    .flex_shrink_0()
+                    .pr_2()
+                    .text_size(px(cap_fs))
+                    .line_height(px(cap_fs * 0.92))
+                    .font_weight(FontWeight::BOLD)
+                    .font_family(initial_font.clone())
+                    .text_color(*initial_color)
+                    .child(initial.clone());
+                let body_el = PreparedNode::Text(body.clone()).to_element(
+                    palette,
+                    on_link_click,
+                    selection_anchor,
+                    last_link_pos,
+                );
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .child(cap_el)
+                    .child(div().flex_1().min_w(px(0.0)).child(body_el))
+                    .into_any_element()
+            }
+            PreparedNode::Floated {
+                float_dir,
+                media,
+                beside,
+            } => {
+                let media_el = div()
+                    .w(relative(0.42))
+                    .flex_shrink_0()
+                    .child(media.to_element(
+                        palette,
+                        on_link_click,
+                        selection_anchor,
+                        last_link_pos,
+                    ));
+                let beside_el = v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .children(beside.iter().map(|c| {
+                        c.to_element(palette, on_link_click, selection_anchor, last_link_pos)
+                    }));
+                let row = h_flex().w_full().items_start().gap_3();
+                match float_dir {
+                    FloatDir::Left => row.child(media_el).child(beside_el).into_any_element(),
+                    FloatDir::Right => row.child(beside_el).child(media_el).into_any_element(),
+                }
+            }
+            PreparedNode::Box { style, children } => {
+                let mut block_box = v_flex().w_full();
+                block_box = apply_box_style(block_box, style, palette.border);
+                block_box
+                    .children(children.iter().map(|c| {
+                        c.to_element(palette, on_link_click, selection_anchor, last_link_pos)
+                    }))
+                    .into_any_element()
+            }
+            PreparedNode::List { style, items } => {
+                let mut list_box = v_flex().w_full().pl(px(18.0)).my_1().gap_1();
+                list_box = apply_box_style(list_box, style, palette.border);
+                for item in items {
+                    let mut row = h_flex().w_full().items_start().gap_2();
+                    row = apply_box_style(row, &item.style, palette.border);
+                    row = row
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(item.marker_fs))
+                                .text_color(item.marker_color)
+                                .child(item.marker.clone()),
+                        )
+                        .child(v_flex().flex_1().min_w(px(0.0)).children(
+                            item.children.iter().map(|c| {
+                                c.to_element(
+                                    palette,
+                                    on_link_click,
+                                    selection_anchor,
+                                    last_link_pos,
+                                )
+                            }),
+                        ));
+                    list_box = list_box.child(row);
+                }
+                list_box.into_any_element()
+            }
+            PreparedNode::Table { style, rows } => {
+                let mut tbl = v_flex()
+                    .w_full()
+                    .my_2()
+                    .border_1()
+                    .border_color(palette.border);
+                tbl = apply_box_style(tbl, style, palette.border);
+                for row_cells in rows {
+                    let has_colspan = row_cells.iter().any(|c| c.colspan > 1);
+                    let total_cols: u32 = row_cells.iter().map(|c| c.colspan).sum::<u32>().max(1);
+                    let mut row_el = h_flex().w_full().items_stretch();
+                    for cell in row_cells {
+                        let mut cell_box = if let Some(w) = cell.style.width_px {
+                            v_flex().w(px(w)).flex_shrink_0()
+                        } else if has_colspan {
+                            v_flex().w(relative(cell.colspan as f32 / total_cols as f32))
+                        } else {
+                            v_flex().flex_1()
+                        };
+                        cell_box = cell_box
+                            .min_w(px(0.0))
+                            .p_1p5()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(palette.border);
+                        cell_box = apply_box_style(cell_box, &cell.style, palette.border);
+                        cell_box = cell_box.children(cell.children.iter().map(|c| {
+                            c.to_element(palette, on_link_click, selection_anchor, last_link_pos)
+                        }));
+                        row_el = row_el.child(cell_box);
+                    }
+                    tbl = tbl.child(row_el);
+                }
+                tbl.into_any_element()
+            }
+        }
+    }
+}
+
 struct DomWalker<'a> {
     cfg: &'a RenderConfig<'a>,
+    css_rules: CssRuleSet,
+    resolved_base_font: SharedString,
     block_seq: u64,
+    text_block_seq: usize,
+    ancestors: Vec<ElemSnap>,
+}
+
+fn collect_plain_dom_text(nodes: &[DomNode], out: &mut String) {
+    for n in nodes {
+        match n {
+            DomNode::Text(t) => out.push_str(&decode_html_entities(t)),
+            DomNode::Element { children, .. } => collect_plain_dom_text(children, out),
+            DomNode::Comment(_) => {}
+        }
+    }
+}
+
+fn parse_mathml_node(node: &DomNode) -> Option<PreparedMath> {
+    match node {
+        DomNode::Text(t) => {
+            let s = decode_html_entities(t).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(PreparedMath::Token(s, false))
+            }
+        }
+        DomNode::Comment(_) => None,
+        DomNode::Element {
+            tag_name, children, ..
+        } => {
+            let tag = tag_name.to_ascii_lowercase();
+            let parsed_children: Vec<PreparedMath> =
+                children.iter().filter_map(parse_mathml_node).collect();
+            match tag.as_str() {
+                "mi" => {
+                    let mut txt = String::new();
+                    collect_plain_dom_text(children, &mut txt);
+                    let trimmed = txt.trim().to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PreparedMath::Token(trimmed, true))
+                    }
+                }
+                "mn" | "mo" | "mtext" => {
+                    let mut txt = String::new();
+                    collect_plain_dom_text(children, &mut txt);
+                    let trimmed = txt.trim().to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PreparedMath::Token(trimmed, false))
+                    }
+                }
+                "mfrac" if parsed_children.len() >= 2 => Some(PreparedMath::Frac {
+                    num: Box::new(parsed_children[0].clone()),
+                    den: Box::new(parsed_children[1].clone()),
+                }),
+                "msup" if parsed_children.len() >= 2 => Some(PreparedMath::Script {
+                    base: Box::new(parsed_children[0].clone()),
+                    sup: Some(Box::new(parsed_children[1].clone())),
+                    sub: None,
+                }),
+                "msub" if parsed_children.len() >= 2 => Some(PreparedMath::Script {
+                    base: Box::new(parsed_children[0].clone()),
+                    sup: None,
+                    sub: Some(Box::new(parsed_children[1].clone())),
+                }),
+                "msubsup" if parsed_children.len() >= 3 => Some(PreparedMath::Script {
+                    base: Box::new(parsed_children[0].clone()),
+                    sub: Some(Box::new(parsed_children[1].clone())),
+                    sup: Some(Box::new(parsed_children[2].clone())),
+                }),
+                "msqrt" => {
+                    let inner = if parsed_children.len() == 1 {
+                        parsed_children[0].clone()
+                    } else {
+                        PreparedMath::Row(parsed_children)
+                    };
+                    Some(PreparedMath::Sqrt(Box::new(inner)))
+                }
+                _ => {
+                    if parsed_children.is_empty() {
+                        None
+                    } else if parsed_children.len() == 1 {
+                        Some(parsed_children.into_iter().next().unwrap())
+                    } else {
+                        Some(PreparedMath::Row(parsed_children))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> DomWalker<'a> {
@@ -1368,7 +2368,7 @@ impl<'a> DomWalker<'a> {
         &mut self,
         flow: &mut InlineFlow,
         style: &CssBoxStyle,
-        out: &mut Vec<AnyElement>,
+        out: &mut Vec<PreparedNode>,
         preserve_ws: bool,
     ) {
         let text = if preserve_ws {
@@ -1383,19 +2383,50 @@ impl<'a> DomWalker<'a> {
             return;
         }
 
-        // Apply persistent annotations & active search highlights
+        let block_index = self.text_block_seq;
+        self.text_block_seq += 1;
+
+        // Apply persistent annotations (exact range first, then quote fallback) & active search / TTS highlights
         for ann in self.cfg.annotations {
-            if ann.is_highlight() && !ann.quote.trim().is_empty() {
-                let bg = highlight_swatch_color(&ann.color);
+            if !ann.is_highlight() {
+                continue;
+            }
+            let bg = highlight_swatch_color(&ann.color);
+            let make_style = || match ann.effective_style() {
+                "underline" => HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(bg),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+                "squiggly" => HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(bg),
+                        wavy: true,
+                    }),
+                    ..Default::default()
+                },
+                _ => HighlightStyle {
+                    background_color: Some(bg),
+                    color: Some(rgb(0x111111).into()),
+                    ..Default::default()
+                },
+            };
+
+            if ann.block_index == Some(block_index)
+                && let Some((s, e)) = ann.char_range
+                && s < e
+                && e <= text.len()
+                && text.is_char_boundary(s)
+                && text.is_char_boundary(e)
+            {
+                flow.spans.push((s..e, make_style()));
+            } else if !ann.quote.trim().is_empty() {
                 for r in find_ci_ranges(&text, &ann.quote) {
-                    flow.spans.push((
-                        r,
-                        HighlightStyle {
-                            background_color: Some(bg),
-                            color: Some(rgb(0x111111).into()),
-                            ..Default::default()
-                        },
-                    ));
+                    flow.spans.push((r, make_style()));
                 }
             }
         }
@@ -1412,6 +2443,90 @@ impl<'a> DomWalker<'a> {
                 ));
             }
         }
+        if let Some(tts) = self.cfg.tts_highlight {
+            for r in find_ci_ranges(&text, tts) {
+                flow.spans.push((
+                    r,
+                    HighlightStyle {
+                        background_color: Some(rgba(0x3b82f633).into()),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.5),
+                            color: Some(rgb(0x3b82f6).into()),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+
+        let mut shifted_spans = std::mem::take(&mut flow.spans);
+        let mut shifted_links = std::mem::take(&mut flow.links);
+
+        // Handle drop-cap extraction when requested by CSS/class
+        if style.drop_cap
+            && !preserve_ws
+            && let Some(first_ch) = text.chars().next()
+            && first_ch.is_alphabetic()
+            && text.chars().count() > 8
+        {
+            let split = first_ch.len_utf8();
+            let rest_str = text[split..].trim_start().to_string();
+            let shift = text.len() - rest_str.len();
+            shifted_spans.retain_mut(|(r, _)| {
+                if r.end <= shift {
+                    return false;
+                }
+                r.start = r.start.saturating_sub(shift);
+                r.end -= shift;
+                true
+            });
+            shifted_links.retain_mut(|(r, _)| {
+                if r.end <= shift {
+                    return false;
+                }
+                r.start = r.start.saturating_sub(shift);
+                r.end -= shift;
+                true
+            });
+            let merged = merge_highlights(shifted_spans);
+            let fs = style.font_size_px.unwrap_or(self.cfg.base_font_size);
+            let lh = fs * self.cfg.line_height;
+            let resolved_family: SharedString = match style.font_family.as_deref() {
+                Some(f) => resolve_font_family(f).into(),
+                None => self.resolved_base_font.clone(),
+            };
+            let ts = TextStyleRefinement {
+                font_size: Some(px(fs).into()),
+                line_height: Some(px(lh).into()),
+                font_family: Some(resolved_family.clone()),
+                color: Some(style.color.unwrap_or(self.cfg.palette.fg)),
+                font_weight: style.font_weight,
+                font_style: style.font_style,
+                text_align: Some(TextAlign::Left),
+                ..Default::default()
+            };
+            let order = self.cfg.order_base + self.block_seq + 1;
+            let id = self.next_id("dcap");
+            out.push(PreparedNode::DropCap {
+                initial: first_ch.to_string(),
+                initial_color: style.color.unwrap_or(self.cfg.palette.fg),
+                initial_font: resolved_family,
+                base_fs: fs,
+                body: PreparedTextBlock {
+                    id,
+                    block_index,
+                    text: rest_str.into(),
+                    highlights: merged,
+                    document_order: order,
+                    text_style: ts,
+                    links: Arc::new(shifted_links),
+                    keep_with_next: style.keep_with_next,
+                },
+            });
+            flow.text.clear();
+            return;
+        }
 
         // Apply text-indent visually as leading em-spaces if specified
         let (final_text, offset_shift) = if let Some(ind) = style.text_indent_px
@@ -1425,8 +2540,6 @@ impl<'a> DomWalker<'a> {
             (text, 0)
         };
 
-        let mut shifted_spans = std::mem::take(&mut flow.spans);
-        let mut shifted_links = std::mem::take(&mut flow.links);
         if offset_shift > 0 {
             for (r, _) in &mut shifted_spans {
                 r.start += offset_shift;
@@ -1442,7 +2555,7 @@ impl<'a> DomWalker<'a> {
         let fs = style.font_size_px.unwrap_or(self.cfg.base_font_size);
         let lh = fs * self.cfg.line_height;
         let align = match self.cfg.text_align.to_ascii_lowercase().as_str() {
-            "left" => TextAlign::Left,
+            "left" | "justify" => TextAlign::Left,
             "center" => TextAlign::Center,
             "right" => TextAlign::Right,
             _ => {
@@ -1455,12 +2568,14 @@ impl<'a> DomWalker<'a> {
                 }
             }
         };
-        let resolved_family =
-            resolve_font_family(style.font_family.as_deref().unwrap_or(self.cfg.font_family));
+        let resolved_family: SharedString = match style.font_family.as_deref() {
+            Some(f) => resolve_font_family(f).into(),
+            None => self.resolved_base_font.clone(),
+        };
         let mut ts = TextStyleRefinement {
             font_size: Some(px(fs).into()),
             line_height: Some(px(lh).into()),
-            font_family: Some(resolved_family.into()),
+            font_family: Some(resolved_family),
             color: Some(style.color.unwrap_or(self.cfg.palette.fg)),
             font_weight: style.font_weight,
             font_style: style.font_style,
@@ -1482,25 +2597,59 @@ impl<'a> DomWalker<'a> {
         }
 
         let shared: SharedString = final_text.into();
-        let styled_text = if merged.is_empty() {
-            StyledText::new(shared.clone())
-        } else {
-            StyledText::new(shared.clone()).with_highlights(merged)
-        };
         let order = self.cfg.order_base + self.block_seq + 1;
         let id = self.next_id("txt");
-        let block = EbookTextBlock {
+        out.push(PreparedNode::Text(PreparedTextBlock {
             id,
+            block_index,
             text: shared,
-            styled_text,
+            highlights: merged,
             document_order: order,
             text_style: ts,
             links: Arc::new(shifted_links),
-            on_link_click: self.cfg.on_link_click.clone(),
-        };
-        out.push(block.into_any_element());
+            keep_with_next: style.keep_with_next,
+        }));
 
         flow.text.clear();
+    }
+
+    fn render_svg_node(&mut self, node: &DomNode, style: &CssBoxStyle) -> Option<PreparedNode> {
+        let xml = serialize_dom_node_xml(node);
+        let key = format!("svg:{}", xml);
+        if let Ok(guard) = self.cfg.image_cache.lock()
+            && let Some(existing) = guard.get(&key)
+        {
+            let max_w = style
+                .max_width_px
+                .or(style.width_px)
+                .unwrap_or(self.cfg.column_px)
+                .min(self.cfg.column_px)
+                .max(32.0);
+            return Some(PreparedNode::Svg {
+                id: self.next_id("svg"),
+                image: existing.clone(),
+                max_w,
+                height: style.height_px,
+                align: style.text_align,
+            });
+        }
+        let image = Arc::new(Image::from_bytes(ImageFormat::Svg, xml.into_bytes()));
+        if let Ok(mut guard) = self.cfg.image_cache.lock() {
+            guard.insert(key, image.clone());
+        }
+        let max_w = style
+            .max_width_px
+            .or(style.width_px)
+            .unwrap_or(self.cfg.column_px)
+            .min(self.cfg.column_px)
+            .max(32.0);
+        Some(PreparedNode::Svg {
+            id: self.next_id("svg"),
+            image,
+            max_w,
+            height: style.height_px,
+            align: style.text_align,
+        })
     }
 
     fn render_image_el(
@@ -1508,7 +2657,7 @@ impl<'a> DomWalker<'a> {
         src: &str,
         style: &CssBoxStyle,
         align: Option<TextAlign>,
-    ) -> Option<AnyElement> {
+    ) -> Option<PreparedNode> {
         let image = decode_data_uri_image(src, self.cfg.image_cache)?;
         let max_w = style
             .max_width_px
@@ -1516,31 +2665,16 @@ impl<'a> DomWalker<'a> {
             .unwrap_or(self.cfg.column_px)
             .min(self.cfg.column_px)
             .max(32.0);
-        let mut im = img(ImageSource::Image(image))
-            .max_w(px(max_w))
-            .object_fit(ObjectFit::ScaleDown);
-        if let Some(w) = style.width_px {
-            im = im.w(px(w.min(self.cfg.column_px)));
-        }
-        if let Some(h) = style.height_px {
-            im = im.h(px(h));
-        }
-
         let id = self.next_id("img");
-        let href = format!("img:{src}");
-        let on_click = self.cfg.on_link_click.clone();
-        let mut wrapper = h_flex().w_full().my_2();
-        wrapper = match align {
-            Some(TextAlign::Center) => wrapper.justify_center(),
-            Some(TextAlign::Right) => wrapper.justify_end(),
-            _ => wrapper.justify_center(),
-        };
-        let clickable = div()
-            .id(id)
-            .cursor_pointer()
-            .on_click(move |_, window, cx| on_click(&href, window, cx))
-            .child(im);
-        Some(wrapper.child(clickable).into_any_element())
+        Some(PreparedNode::Image {
+            id,
+            image,
+            max_w,
+            width: style.width_px.map(|w| w.min(self.cfg.column_px)),
+            height: style.height_px,
+            align,
+            href: format!("img:{src}"),
+        })
     }
 
     fn render_nodes_into_container(
@@ -1549,15 +2683,40 @@ impl<'a> DomWalker<'a> {
         parent_style: &CssBoxStyle,
         preserve_ws: bool,
         link: Option<&str>,
-    ) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = Vec::new();
+    ) -> Vec<PreparedNode> {
+        let mut out: Vec<PreparedNode> = Vec::new();
         let mut flow = InlineFlow::default();
+        let mut prev_elem: Option<ElemSnap> = None;
+        let mut seen_element = false;
+        let mut pending_float: Option<(FloatDir, PreparedNode)> = None;
+
+        let push_node =
+            |node: PreparedNode,
+             out: &mut Vec<PreparedNode>,
+             pending_float: &mut Option<(FloatDir, PreparedNode)>| {
+                if let Some((dir, media)) = pending_float.take() {
+                    out.push(PreparedNode::Floated {
+                        float_dir: dir,
+                        media: Box::new(media),
+                        beside: vec![node],
+                    });
+                } else {
+                    out.push(node);
+                }
+            };
 
         for node in nodes {
             match node {
                 DomNode::Comment(_) => {}
                 DomNode::Text(t) => {
-                    flow.push_text(t, parent_style, preserve_ws, link);
+                    flow.push_text(
+                        t,
+                        parent_style,
+                        preserve_ws,
+                        link,
+                        self.cfg.hyphenation,
+                        self.cfg.book_lang,
+                    );
                 }
                 DomNode::Element {
                     tag_name,
@@ -1571,8 +2730,22 @@ impl<'a> DomWalker<'a> {
                     ) {
                         continue;
                     }
-                    let node_style = compute_node_style(&tag, attributes, parent_style, self.cfg);
+                    let is_first = !seen_element;
+                    seen_element = true;
+                    let cur_snap = ElemSnap::from_attrs(&tag, attributes);
+                    let node_style = compute_node_style(
+                        &tag,
+                        attributes,
+                        parent_style,
+                        self.cfg,
+                        &self.css_rules,
+                        &self.ancestors,
+                        prev_elem.as_ref(),
+                        &cur_snap,
+                        is_first,
+                    );
                     if node_style.display_none || node_style.visibility_hidden {
+                        prev_elem = Some(cur_snap);
                         continue;
                     }
 
@@ -1591,7 +2764,14 @@ impl<'a> DomWalker<'a> {
                                 .next()
                                 .or(node_style.background_color)
                                 .unwrap_or(self.cfg.palette.border);
-                            out.push(div().w_full().h(px(h)).my_3().bg(bg).into_any_element());
+                            push_node(
+                                PreparedNode::Hr {
+                                    height: h,
+                                    color: bg,
+                                },
+                                &mut out,
+                                &mut pending_float,
+                            );
                         }
                         "img" => {
                             if let Some(src) = attributes.get("src") {
@@ -1599,18 +2779,50 @@ impl<'a> DomWalker<'a> {
                                 if let Some(el) =
                                     self.render_image_el(src, &node_style, node_style.text_align)
                                 {
-                                    out.push(el);
+                                    if let Some(dir) = node_style.float_dir {
+                                        if let Some((old_dir, old_media)) = pending_float.take() {
+                                            out.push(PreparedNode::Floated {
+                                                float_dir: old_dir,
+                                                media: Box::new(old_media),
+                                                beside: Vec::new(),
+                                            });
+                                        }
+                                        pending_float = Some((dir, el));
+                                    } else {
+                                        push_node(el, &mut out, &mut pending_float);
+                                    }
                                 }
                             }
                         }
                         "svg" => {
-                            if let Some(src) = find_svg_image_href(children) {
-                                self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
-                                if let Some(el) =
-                                    self.render_image_el(&src, &node_style, node_style.text_align)
-                                {
-                                    out.push(el);
+                            self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
+                            let el = if let Some(src) = find_svg_image_href(children) {
+                                self.render_image_el(&src, &node_style, node_style.text_align)
+                            } else {
+                                self.render_svg_node(node, &node_style)
+                            };
+                            if let Some(el) = el {
+                                if let Some(dir) = node_style.float_dir {
+                                    pending_float = Some((dir, el));
+                                } else {
+                                    push_node(el, &mut out, &mut pending_float);
                                 }
+                            }
+                        }
+                        "math" => {
+                            self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
+                            if let Some(expr) = parse_mathml_node(node) {
+                                let fs = node_style.font_size_px.unwrap_or(self.cfg.base_font_size);
+                                let color = node_style.color.unwrap_or(self.cfg.palette.fg);
+                                push_node(
+                                    PreparedNode::Math {
+                                        expr,
+                                        font_size: fs,
+                                        color,
+                                    },
+                                    &mut out,
+                                    &mut pending_float,
+                                );
                             }
                         }
                         "a" => {
@@ -1625,6 +2837,27 @@ impl<'a> DomWalker<'a> {
                             );
                         }
                         _ if is_inline_tag(&tag) => {
+                            if tag == "sup" || tag == "sub" {
+                                let mut raw_sub = String::new();
+                                collect_plain_dom_text(children, &mut raw_sub);
+                                let mapped = if tag == "sup" {
+                                    to_superscript(&raw_sub)
+                                } else {
+                                    to_subscript(&raw_sub)
+                                };
+                                if let Some(u) = mapped {
+                                    flow.push_text(
+                                        &u,
+                                        parent_style,
+                                        true,
+                                        link,
+                                        false,
+                                        self.cfg.book_lang,
+                                    );
+                                    prev_elem = Some(cur_snap);
+                                    continue;
+                                }
+                            }
                             self.collect_inline_children(
                                 children,
                                 &node_style,
@@ -1641,10 +2874,11 @@ impl<'a> DomWalker<'a> {
                                 .get("start")
                                 .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(1);
-                            let mut list_box = v_flex().w_full().pl(px(18.0)).my_1().gap_1();
-                            list_box =
-                                apply_box_style(list_box, &node_style, self.cfg.palette.border);
+                            let mut items = Vec::new();
                             let mut idx = 0;
+                            self.ancestors.push(cur_snap.clone());
+                            let mut li_prev: Option<ElemSnap> = None;
+                            let mut li_seen = false;
                             for child in children {
                                 if let DomNode::Element {
                                     tag_name: ctag,
@@ -1653,47 +2887,65 @@ impl<'a> DomWalker<'a> {
                                 } = child
                                     && ctag.eq_ignore_ascii_case("li")
                                 {
-                                    let li_style =
-                                        compute_node_style("li", cattrs, &node_style, self.cfg);
+                                    let li_first = !li_seen;
+                                    li_seen = true;
+                                    let li_snap = ElemSnap::from_attrs("li", cattrs);
+                                    let li_style = compute_node_style(
+                                        "li",
+                                        cattrs,
+                                        &node_style,
+                                        self.cfg,
+                                        &self.css_rules,
+                                        &self.ancestors,
+                                        li_prev.as_ref(),
+                                        &li_snap,
+                                        li_first,
+                                    );
                                     let marker = if ordered {
                                         format!("{}.", start + idx)
                                     } else {
                                         "•".to_string()
                                     };
                                     idx += 1;
+                                    self.ancestors.push(li_snap.clone());
                                     let li_children = self.render_nodes_into_container(
                                         cchildren, &li_style, false, link,
                                     );
+                                    self.ancestors.pop();
                                     let fs =
                                         li_style.font_size_px.unwrap_or(self.cfg.base_font_size);
-                                    let mut row = h_flex().w_full().items_start().gap_2();
-                                    row = apply_box_style(row, &li_style, self.cfg.palette.border);
-                                    row = row
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(fs))
-                                                .text_color(
-                                                    li_style.color.unwrap_or(self.cfg.palette.fg),
-                                                )
-                                                .child(marker),
-                                        )
-                                        .child(
-                                            v_flex().flex_1().min_w(px(0.0)).children(li_children),
-                                        );
-                                    list_box = list_box.child(row);
+                                    items.push(PreparedListItem {
+                                        marker,
+                                        marker_fs: fs,
+                                        marker_color: li_style.color.unwrap_or(self.cfg.palette.fg),
+                                        style: li_style,
+                                        children: li_children,
+                                    });
+                                    li_prev = Some(li_snap);
                                 }
                             }
-                            out.push(list_box.into_any_element());
+                            self.ancestors.pop();
+                            push_node(
+                                PreparedNode::List {
+                                    style: node_style,
+                                    items,
+                                },
+                                &mut out,
+                                &mut pending_float,
+                            );
                         }
                         "table" => {
                             self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
-                            out.push(self.render_table(children, &node_style));
+                            self.ancestors.push(cur_snap.clone());
+                            let tbl = self.render_table(children, node_style);
+                            self.ancestors.pop();
+                            push_node(tbl, &mut out, &mut pending_float);
                         }
                         _ => {
-                            // Block element: html, body, div, section, p, h1..h6, blockquote, pre, etc.
+                            // Block element: html, body, div, section, p, h1..h6, blockquote, pre, figure, etc.
                             self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
-                            let mut child_els = if tag == "pre"
+                            self.ancestors.push(cur_snap.clone());
+                            let child_els = if tag == "pre"
                                 && link.is_none()
                                 && let Some((code, lang)) =
                                     extract_plain_code_block(children, attributes)
@@ -1736,26 +2988,43 @@ impl<'a> DomWalker<'a> {
                                     link,
                                 )
                             };
+                            self.ancestors.pop();
                             if !child_els.is_empty()
                                 || node_style.border_widths.iter().any(|&w| w > 0.0)
                                 || node_style.background_color.is_some()
                             {
-                                let mut block_box = v_flex().w_full();
-                                block_box = apply_box_style(
-                                    block_box,
-                                    &node_style,
-                                    self.cfg.palette.border,
-                                );
-                                block_box = block_box.children(child_els.drain(..));
-                                out.push(block_box.into_any_element());
+                                let float_dir = node_style.float_dir;
+                                let bx = PreparedNode::Box {
+                                    style: node_style,
+                                    children: child_els,
+                                };
+                                if let Some(dir) = float_dir {
+                                    pending_float = Some((dir, bx));
+                                } else {
+                                    push_node(bx, &mut out, &mut pending_float);
+                                }
                             }
                         }
                     }
+                    prev_elem = Some(cur_snap);
                 }
             }
         }
 
+        let pre_len = out.len();
         self.flush_flow(&mut flow, parent_style, &mut out, preserve_ws);
+        if let Some((dir, media)) = pending_float.take() {
+            let beside = if out.len() > pre_len {
+                out.split_off(pre_len)
+            } else {
+                Vec::new()
+            };
+            out.push(PreparedNode::Floated {
+                float_dir: dir,
+                media: Box::new(media),
+                beside,
+            });
+        }
         out
     }
 
@@ -1766,12 +3035,19 @@ impl<'a> DomWalker<'a> {
         preserve_ws: bool,
         link: Option<&str>,
         flow: &mut InlineFlow,
-        out: &mut Vec<AnyElement>,
+        out: &mut Vec<PreparedNode>,
     ) {
         for node in nodes {
             match node {
                 DomNode::Comment(_) => {}
-                DomNode::Text(t) => flow.push_text(t, style, preserve_ws, link),
+                DomNode::Text(t) => flow.push_text(
+                    t,
+                    style,
+                    preserve_ws,
+                    link,
+                    self.cfg.hyphenation,
+                    self.cfg.book_lang,
+                ),
                 DomNode::Element {
                     tag_name,
                     attributes,
@@ -1780,16 +3056,63 @@ impl<'a> DomWalker<'a> {
                     let tag = tag_name.to_ascii_lowercase();
                     if matches!(
                         tag.as_str(),
-                        "head" | "style" | "script" | "title" | "meta" | "link" | "noscript"
+                        "head" | "style" | "script" | "title" | "meta" | "link" | "noscript" | "rp"
                     ) {
                         continue;
                     }
-                    let cstyle = compute_node_style(&tag, attributes, style, self.cfg);
+                    let c_snap = ElemSnap::from_attrs(&tag, attributes);
+                    let cstyle = compute_node_style(
+                        &tag,
+                        attributes,
+                        style,
+                        self.cfg,
+                        &self.css_rules,
+                        &self.ancestors,
+                        None,
+                        &c_snap,
+                        false,
+                    );
                     if cstyle.display_none || cstyle.visibility_hidden {
                         continue;
                     }
                     if tag == "br" {
                         flow.text.push('\n');
+                    } else if tag == "rt" {
+                        let mut rt_txt = String::new();
+                        collect_plain_dom_text(children, &mut rt_txt);
+                        let trimmed = rt_txt.trim();
+                        if !trimmed.is_empty() {
+                            let mut rt_style = cstyle.clone();
+                            rt_style.color = Some(self.cfg.palette.muted);
+                            flow.push_text(
+                                &format!(" ({trimmed})"),
+                                &rt_style,
+                                true,
+                                link,
+                                false,
+                                self.cfg.book_lang,
+                            );
+                        }
+                    } else if tag == "sup" || tag == "sub" {
+                        let mut raw_sub = String::new();
+                        collect_plain_dom_text(children, &mut raw_sub);
+                        let mapped = if tag == "sup" {
+                            to_superscript(&raw_sub)
+                        } else {
+                            to_subscript(&raw_sub)
+                        };
+                        if let Some(u) = mapped {
+                            flow.push_text(&u, style, true, link, false, self.cfg.book_lang);
+                        } else {
+                            self.collect_inline_children(
+                                children,
+                                &cstyle,
+                                preserve_ws,
+                                link,
+                                flow,
+                                out,
+                            );
+                        }
                     } else if tag == "img" {
                         if let Some(src) = attributes.get("src") {
                             self.flush_flow(flow, style, out, preserve_ws);
@@ -1799,12 +3122,25 @@ impl<'a> DomWalker<'a> {
                             }
                         }
                     } else if tag == "svg" {
+                        self.flush_flow(flow, style, out, preserve_ws);
                         if let Some(src) = find_svg_image_href(children) {
-                            self.flush_flow(flow, style, out, preserve_ws);
                             if let Some(el) = self.render_image_el(&src, &cstyle, cstyle.text_align)
                             {
                                 out.push(el);
                             }
+                        } else if let Some(el) = self.render_svg_node(node, &cstyle) {
+                            out.push(el);
+                        }
+                    } else if tag == "math" {
+                        self.flush_flow(flow, style, out, preserve_ws);
+                        if let Some(expr) = parse_mathml_node(node) {
+                            let fs = cstyle.font_size_px.unwrap_or(self.cfg.base_font_size);
+                            let color = cstyle.color.unwrap_or(self.cfg.palette.fg);
+                            out.push(PreparedNode::Math {
+                                expr,
+                                font_size: fs,
+                                color,
+                            });
                         }
                     } else {
                         let clink = if tag == "a" {
@@ -1826,19 +3162,13 @@ impl<'a> DomWalker<'a> {
         }
     }
 
-    fn render_table(&mut self, nodes: &[DomNode], table_style: &CssBoxStyle) -> AnyElement {
+    fn render_table(&mut self, nodes: &[DomNode], table_style: CssBoxStyle) -> PreparedNode {
         let mut rows: Vec<(bool, &Vec<DomNode>)> = Vec::new();
         collect_table_rows(nodes, false, &mut rows);
 
-        let mut tbl = v_flex()
-            .w_full()
-            .my_2()
-            .border_1()
-            .border_color(self.cfg.palette.border);
-        tbl = apply_box_style(tbl, table_style, self.cfg.palette.border);
-
+        let mut prepared_rows = Vec::with_capacity(rows.len());
         for (in_thead, row_cells) in rows {
-            let mut row_el = h_flex().w_full().items_stretch();
+            let mut prepared_cells = Vec::new();
             for cell in row_cells {
                 if let DomNode::Element {
                     tag_name,
@@ -1850,30 +3180,44 @@ impl<'a> DomWalker<'a> {
                     if ctag != "td" && ctag != "th" {
                         continue;
                     }
-                    let mut cstyle = compute_node_style(&ctag, attributes, table_style, self.cfg);
+                    let c_snap = ElemSnap::from_attrs(&ctag, attributes);
+                    let mut cstyle = compute_node_style(
+                        &ctag,
+                        attributes,
+                        &table_style,
+                        self.cfg,
+                        &self.css_rules,
+                        &self.ancestors,
+                        None,
+                        &c_snap,
+                        false,
+                    );
                     if ctag == "th" || in_thead {
                         cstyle.font_weight = Some(FontWeight::BOLD);
                         if cstyle.background_color.is_none() {
                             cstyle.background_color = Some(self.cfg.palette.surface);
                         }
                     }
+                    let colspan = attributes
+                        .get("colspan")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 16);
                     let cell_children =
                         self.render_nodes_into_container(children, &cstyle, false, None);
-                    let mut cell_box = v_flex()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .p_1p5()
-                        .border_r_1()
-                        .border_b_1()
-                        .border_color(self.cfg.palette.border);
-                    cell_box = apply_box_style(cell_box, &cstyle, self.cfg.palette.border);
-                    cell_box = cell_box.children(cell_children);
-                    row_el = row_el.child(cell_box);
+                    prepared_cells.push(PreparedTableCell {
+                        style: cstyle,
+                        colspan,
+                        children: cell_children,
+                    });
                 }
             }
-            tbl = tbl.child(row_el);
+            prepared_rows.push(prepared_cells);
         }
-        tbl.into_any_element()
+        PreparedNode::Table {
+            style: table_style,
+            rows: prepared_rows,
+        }
     }
 }
 
@@ -1929,6 +3273,9 @@ fn is_inline_tag(tag: &str) -> bool {
             | "bdo"
             | "font"
             | "label"
+            | "ruby"
+            | "rt"
+            | "rp"
     )
 }
 
@@ -1992,18 +3339,14 @@ pub fn resolve_font_family(name: &str) -> String {
 }
 
 /// Render an `EbookDomTree` into a full-fidelity GPUI element tree.
+#[allow(dead_code)]
 pub fn render_ebook_dom(dom: &EbookDomTree, cfg: &RenderConfig<'_>) -> AnyElement {
-    let root_style = CssBoxStyle {
-        color: Some(cfg.palette.fg),
-        font_size_px: Some(cfg.base_font_size),
-        font_family: None,
-        line_height_px: Some(cfg.base_font_size * cfg.line_height),
-        rtl: Some(cfg.rtl_mode),
-        ..Default::default()
-    };
-    let mut walker = DomWalker { cfg, block_seq: 0 };
-    let children = walker.render_nodes_into_container(&dom.root_nodes, &root_style, false, None);
-    v_flex().w_full().children(children).into_any_element()
+    PreparedDom::build(dom, cfg).render(
+        &cfg.palette,
+        &cfg.on_link_click,
+        cfg.selection_anchor,
+        cfg.last_link_pos,
+    )
 }
 
 pub type SeekCallback = Arc<dyn Fn(f32, &mut Window, &mut App) + Send + Sync>;
@@ -2312,6 +3655,9 @@ mod tests {
         let dom = EbookDomTree::parse(&inlined);
         let palette = crate::ui_helpers::theme_palette_for("Light", "", "");
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        let sel_slot = Arc::new(Mutex::new(None));
+        let link_slot = Arc::new(Mutex::new(None));
+        let rules = CssRuleSet::default();
         let cfg = RenderConfig {
             id_prefix: "test",
             order_base: 0,
@@ -2322,11 +3668,16 @@ mod tests {
             font_family: "Georgia",
             text_align: "Default",
             rtl_mode: false,
+            hyphenation: false,
+            book_lang: "en",
             column_px: 640.0,
             annotations: &[],
             active_search: None,
+            tts_highlight: None,
             image_cache: &cache,
             on_link_click: Arc::new(|_, _, _| {}),
+            selection_anchor: &sel_slot,
+            last_link_pos: &link_slot,
         };
         let parent = CssBoxStyle::default();
 
@@ -2357,8 +3708,18 @@ mod tests {
         else {
             panic!("chapter-header not found");
         };
-        let hdr_style =
-            compute_node_style(&tag_name.to_ascii_lowercase(), attributes, &parent, &cfg);
+        let hdr_snap = ElemSnap::from_attrs(tag_name, attributes);
+        let hdr_style = compute_node_style(
+            &tag_name.to_ascii_lowercase(),
+            attributes,
+            &parent,
+            &cfg,
+            &rules,
+            &[],
+            None,
+            &hdr_snap,
+            true,
+        );
         assert!((hdr_style.border_widths[0] - 1.5).abs() < 0.01);
         assert!((hdr_style.border_widths[2] - 1.5).abs() < 0.01);
         assert_eq!(hdr_style.padding[0], Some(12.0));
@@ -2372,7 +3733,18 @@ mod tests {
         else {
             panic!("chapter-num not found");
         };
-        let num_style = compute_node_style(&ptag.to_ascii_lowercase(), pattrs, &hdr_style, &cfg);
+        let num_snap = ElemSnap::from_attrs(ptag, pattrs);
+        let num_style = compute_node_style(
+            &ptag.to_ascii_lowercase(),
+            pattrs,
+            &hdr_style,
+            &cfg,
+            &rules,
+            &[hdr_snap],
+            None,
+            &num_snap,
+            true,
+        );
         assert_eq!(num_style.text_align, Some(TextAlign::Right));
         assert!((num_style.font_size_px.unwrap() - 13.6).abs() < 0.1);
     }
@@ -2427,6 +3799,9 @@ fn main() {
         let dom = EbookDomTree::parse(html);
         let palette = crate::ui_helpers::theme_palette_for("Light", "", "");
         let cache = Arc::new(Mutex::new(HashMap::new()));
+        let sel_slot = Arc::new(Mutex::new(None));
+        let link_slot = Arc::new(Mutex::new(None));
+        let rules = CssRuleSet::default();
         let cfg = RenderConfig {
             id_prefix: "sem",
             order_base: 0,
@@ -2437,11 +3812,16 @@ fn main() {
             font_family: "Georgia",
             text_align: "Default",
             rtl_mode: false,
+            hyphenation: false,
+            book_lang: "en",
             column_px: 640.0,
             annotations: &[],
             active_search: None,
+            tts_highlight: None,
             image_cache: &cache,
             on_link_click: Arc::new(|_, _, _| {}),
+            selection_anchor: &sel_slot,
+            last_link_pos: &link_slot,
         };
         let parent = CssBoxStyle::default();
 
@@ -2466,22 +3846,247 @@ fn main() {
         else {
             unreachable!()
         };
-        let figcap = compute_node_style("figcaption", attributes, &parent, &cfg);
+        let fig_snap = ElemSnap::from_attrs("figcaption", attributes);
+        let figcap = compute_node_style(
+            "figcaption",
+            attributes,
+            &parent,
+            &cfg,
+            &rules,
+            &[],
+            None,
+            &fig_snap,
+            true,
+        );
         assert_eq!(figcap.font_style, Some(FontStyle::Italic));
         assert_eq!(figcap.text_align, Some(TextAlign::Center));
 
         let DomNode::Element { attributes, .. } = find_tag(&dom.root_nodes, "dd").unwrap() else {
             unreachable!()
         };
-        let dd = compute_node_style("dd", attributes, &parent, &cfg);
+        let dd_snap = ElemSnap::from_attrs("dd", attributes);
+        let dd = compute_node_style(
+            "dd",
+            attributes,
+            &parent,
+            &cfg,
+            &rules,
+            &[],
+            None,
+            &dd_snap,
+            false,
+        );
         assert_eq!(dd.margin[3], Some(20.0));
 
         let DomNode::Element { attributes, .. } = find_tag(&dom.root_nodes, "details").unwrap()
         else {
             unreachable!()
         };
-        let details = compute_node_style("details", attributes, &parent, &cfg);
+        let det_snap = ElemSnap::from_attrs("details", attributes);
+        let details = compute_node_style(
+            "details",
+            attributes,
+            &parent,
+            &cfg,
+            &rules,
+            &[],
+            None,
+            &det_snap,
+            true,
+        );
         assert_eq!(details.border_radius, Some(6.0));
         assert_eq!(details.border_widths, [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[core::prelude::v1::test]
+    fn test_resolve_font_family_monospace_is_cross_platform() {
+        let mono = resolve_font_family("monospace");
+        if cfg!(target_os = "windows") {
+            assert_eq!(mono, "Consolas");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(mono, "Menlo");
+        } else {
+            assert_eq!(mono, "DejaVu Sans Mono");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_prepared_dom_preserves_colspan_links_and_highlights() {
+        let html = r#"<html><body>
+            <p>Hello <a href="https://example.com">world</a></p>
+            <table><tr><td colspan="2">Wide</td><td>Narrow</td></tr></table>
+        </body></html>"#;
+        let dom = EbookDomTree::parse(html);
+        let palette = crate::ui_helpers::theme_palette_for("Light", "", "");
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let sel_slot = Arc::new(Mutex::new(None));
+        let link_slot = Arc::new(Mutex::new(None));
+        let cfg = RenderConfig {
+            id_prefix: "prep",
+            order_base: 0,
+            theme: "Light",
+            palette,
+            base_font_size: 16.0,
+            line_height: 1.6,
+            font_family: "Georgia",
+            text_align: "Default",
+            rtl_mode: false,
+            hyphenation: false,
+            book_lang: "en",
+            column_px: 640.0,
+            annotations: &[],
+            active_search: Some("Hello"),
+            tts_highlight: None,
+            image_cache: &cache,
+            on_link_click: Arc::new(|_, _, _| {}),
+            selection_anchor: &sel_slot,
+            last_link_pos: &link_slot,
+        };
+        let prepared = PreparedDom::build(&dom, &cfg);
+        assert!(!prepared.nodes.is_empty());
+
+        fn find_table(nodes: &[PreparedNode]) -> Option<&Vec<Vec<PreparedTableCell>>> {
+            for n in nodes {
+                match n {
+                    PreparedNode::Table { rows, .. } => return Some(rows),
+                    PreparedNode::Box { children, .. } => {
+                        if let Some(r) = find_table(children) {
+                            return Some(r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn find_text<'a>(nodes: &'a [PreparedNode], needle: &str) -> Option<&'a PreparedTextBlock> {
+            for n in nodes {
+                match n {
+                    PreparedNode::Text(t) if t.text.contains(needle) => return Some(t),
+                    PreparedNode::Box { children, .. } => {
+                        if let Some(t) = find_text(children, needle) {
+                            return Some(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let txt = find_text(&prepared.nodes, "Hello world").expect("prepared text block");
+        assert_eq!(txt.links.len(), 1);
+        assert_eq!(txt.links[0].1, "https://example.com");
+        assert!(!txt.highlights.is_empty());
+
+        let rows = find_table(&prepared.nodes).expect("prepared table");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].colspan, 2);
+        assert_eq!(rows[0][1].colspan, 1);
+    }
+
+    #[core::prelude::v1::test]
+    fn test_foliate_pillars_pagination_math_svg_ruby_and_range_styles() {
+        let mut long_paras = String::new();
+        for i in 0..10 {
+            long_paras.push_str(&format!(
+                "<p>Paragraph {i}: This is a sufficiently long sentence with multiple words for testing true viewport pagination and widow orphan splitting across pages cleanly.</p>"
+            ));
+        }
+        let html = format!(
+            r#"<html><head><style>p + p {{ text-indent: 1.5em; }}</style></head><body>
+            <h1>Chapter Title</h1>
+            <p class="dropcap">Once upon a time in a quiet library.</p>
+            <p>Water is H<sub>2</sub>O and E = mc<sup>2</sup> with <ruby>漢字<rt>かんじ</rt></ruby>.</p>
+            <svg viewBox="0 0 20 20"><rect width="20" height="20"/></svg>
+            <math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+            {long_paras}
+            </body></html>"#
+        );
+        let dom = EbookDomTree::parse(&html);
+        let palette = crate::ui_helpers::theme_palette_for("Light", "", "");
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let sel_slot = Arc::new(Mutex::new(None));
+        let link_slot = Arc::new(Mutex::new(None));
+        let anns = vec![
+            Annotation {
+                section: 0,
+                quote: "Water".into(),
+                style: "squiggly".into(),
+                color: "blue".into(),
+                block_index: Some(1),
+                char_range: Some((0, 5)),
+                ..Default::default()
+            },
+            Annotation {
+                section: 0,
+                quote: "library".into(),
+                style: "underline".into(),
+                color: "green".into(),
+                ..Default::default()
+            },
+        ];
+        let cfg = RenderConfig {
+            id_prefix: "fol",
+            order_base: 0,
+            theme: "Light",
+            palette,
+            base_font_size: 16.0,
+            line_height: 1.6,
+            font_family: "Georgia",
+            text_align: "Justify",
+            rtl_mode: false,
+            hyphenation: true,
+            book_lang: "en",
+            column_px: 480.0,
+            annotations: &anns,
+            active_search: None,
+            tts_highlight: Some("quiet"),
+            image_cache: &cache,
+            on_link_click: Arc::new(|_, _, _| {}),
+            selection_anchor: &sel_slot,
+            last_link_pos: &link_slot,
+        };
+        let prepared = PreparedDom::build(&dom, &cfg);
+        let pages = prepared.paginate(480.0, 260.0);
+        assert!(
+            pages.len() >= 2,
+            "expected multiple pages, got {}",
+            pages.len()
+        );
+
+        fn has_kind(nodes: &[PreparedNode], pred: &dyn Fn(&PreparedNode) -> bool) -> bool {
+            for n in nodes {
+                if pred(n) {
+                    return true;
+                }
+                if let PreparedNode::Box { children, .. } = n
+                    && has_kind(children, pred)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(has_kind(&prepared.nodes, &|n| matches!(
+            n,
+            PreparedNode::DropCap { .. }
+        )));
+        assert!(has_kind(&prepared.nodes, &|n| matches!(
+            n,
+            PreparedNode::Svg { .. }
+        )));
+        assert!(has_kind(&prepared.nodes, &|n| matches!(
+            n,
+            PreparedNode::Math { .. }
+        )));
+        assert!(has_kind(&prepared.nodes, &|n| matches!(
+            n,
+            PreparedNode::Text(t)
+                if t.text.contains("H\u{2082}O")
+                    && t.text.contains("mc\u{00B2}")
+                    && t.text.contains("(\u{304B}\u{3093}\u{3058})")
+        )));
     }
 }

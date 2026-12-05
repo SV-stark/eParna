@@ -68,6 +68,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.10.0" date="2026-12-05">
+      <description>
+        <p>
+          Foliate-level custom GPUI renderer with paginated 1-up/2-up spreads, widow/orphan
+          control, soft hyphenation, embedded publisher fonts, ruby furigana, drop caps,
+          CSS cascade and floats, underline/squiggly highlights, anchored selection and
+          footnote popovers, inline SVG and MathML, FXL viewport scaling, live TTS snippet
+          sync, viewport virtualization, and chapter pre-warming; plus ebook-rs 0.21.0
+          (X-Ray, ADE page-map, BookPool, CRDT SyncState, Bionic Reading) and gpui-kit 0.12.0.
+        </p>
+      </description>
+    </release>
     <release version="0.9.3" date="2026-11-27">
       <description>
         <p>
