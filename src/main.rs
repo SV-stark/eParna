@@ -3503,6 +3503,7 @@ impl Render for ReaderView {
 
         let header = h_flex()
             .w_full()
+            .flex_shrink_0()
             .justify_between()
             .items_center()
             .gap_3()
@@ -3909,19 +3910,29 @@ impl Render for ReaderView {
         let body = if self.zen_mode || !self.sidebar_open {
             h_flex()
                 .flex_1()
-                .size_full()
+                .w_full()
+                .min_h(px(0.0))
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(content)
                 .into_any_element()
         } else {
-            h_resizable("reader-split")
+            div()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .child(
-                    resizable_panel()
-                        .size(px(sidebar_w))
-                        .size_range(px(180.0)..px(480.0))
-                        .child(sidebar_panel),
+                    h_resizable("reader-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(sidebar_w))
+                                .size_range(px(180.0)..px(480.0))
+                                .child(sidebar_panel),
+                        )
+                        .child(resizable_panel().child(content)),
                 )
-                .child(resizable_panel().child(content))
                 .into_any_element()
         };
 
@@ -4139,6 +4150,7 @@ impl Render for ReaderView {
 
         let bottom_bar = v_flex()
             .w_full()
+            .flex_shrink_0()
             .bg(palette.surface)
             .border_t_1()
             .border_color(palette.border)
