@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 pub type LinkClickCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
-pub type ImageCache = Arc<Mutex<HashMap<String, Arc<Image>>>>;
+pub type ImageCache = Arc<Mutex<HashMap<u64, Arc<Image>>>>;
 pub type SelectionAnchorSlot = Arc<Mutex<Option<SelectionAnchor>>>;
 pub type LinkPosSlot = Arc<Mutex<Option<Point<Pixels>>>>;
 
@@ -324,7 +324,6 @@ fn apply_inline_css(
     theme: &str,
     palette: &ThemePalette,
 ) {
-    let current_fs = style.font_size_px.unwrap_or(base_font_size);
     for decl in css.split(';') {
         let decl = decl.trim();
         if decl.is_empty() {
@@ -338,236 +337,257 @@ fn apply_inline_css(
         if val.is_empty() {
             continue;
         }
-        match prop.as_str() {
-            "display" if val.eq_ignore_ascii_case("none") => style.display_none = true,
-            "visibility" if val.eq_ignore_ascii_case("hidden") => style.visibility_hidden = true,
-            "color" => {
-                if let Some(c) = parse_css_color(val) {
-                    style.color = Some(adapt_fg_for_theme(c, theme, palette));
-                }
+        apply_css_declaration(style, &prop, val, base_font_size, column_px, theme, palette);
+    }
+}
+
+fn apply_css_declaration(
+    style: &mut CssBoxStyle,
+    prop: &str,
+    val: &str,
+    base_font_size: f32,
+    column_px: f32,
+    theme: &str,
+    palette: &ThemePalette,
+) {
+    let current_fs = style.font_size_px.unwrap_or(base_font_size);
+    match prop {
+        "display" if val.eq_ignore_ascii_case("none") => style.display_none = true,
+        "visibility" if val.eq_ignore_ascii_case("hidden") => style.visibility_hidden = true,
+        "color" => {
+            if let Some(c) = parse_css_color(val) {
+                style.color = Some(adapt_fg_for_theme(c, theme, palette));
             }
-            "background-color" | "background" => {
-                for tok in val.split_whitespace() {
-                    if let Some(c) = parse_css_color(tok) {
-                        style.background_color = adapt_bg_for_theme(c, theme, palette);
-                        break;
-                    }
-                }
-            }
-            "font-size" => {
-                let vl = val.to_ascii_lowercase();
-                let fs = match vl.as_str() {
-                    "xx-small" => Some(base_font_size * 0.6),
-                    "x-small" => Some(base_font_size * 0.75),
-                    "small" | "smaller" => Some(current_fs * 0.85),
-                    "medium" => Some(base_font_size),
-                    "large" | "larger" => Some(current_fs * 1.2),
-                    "x-large" => Some(base_font_size * 1.5),
-                    "xx-large" => Some(base_font_size * 2.0),
-                    _ => parse_css_length(val, current_fs, current_fs),
-                };
-                if let Some(px_val) = fs {
-                    style.font_size_px = Some(px_val.clamp(8.0, 96.0));
-                }
-            }
-            "font-weight" => {
-                let vl = val.to_ascii_lowercase();
-                style.font_weight = match vl.as_str() {
-                    "bold" | "bolder" | "700" | "800" | "900" => Some(FontWeight::BOLD),
-                    "600" => Some(FontWeight::SEMIBOLD),
-                    "500" => Some(FontWeight::MEDIUM),
-                    "normal" | "400" => Some(FontWeight::NORMAL),
-                    "light" | "lighter" | "300" | "200" | "100" => Some(FontWeight::LIGHT),
-                    _ => None,
-                };
-            }
-            "font-style" => {
-                let vl = val.to_ascii_lowercase();
-                style.font_style = match vl.as_str() {
-                    "italic" | "oblique" => Some(FontStyle::Italic),
-                    "normal" => Some(FontStyle::Normal),
-                    _ => None,
-                };
-            }
-            "font-family" => {
-                // Respect user's reader typeface choice; only keep explicit monospace fonts.
-                if val.to_ascii_lowercase().contains("mono")
-                    || val.to_ascii_lowercase().contains("consolas")
-                    || val.to_ascii_lowercase().contains("courier")
-                {
-                    style.font_family = Some(resolve_font_family("monospace"));
-                }
-            }
-            "text-align" => {
-                style.text_align = match val.to_ascii_lowercase().as_str() {
-                    "center" => Some(TextAlign::Center),
-                    "right" | "end" => Some(TextAlign::Right),
-                    "left" | "start" | "justify" => Some(TextAlign::Left),
-                    _ => None,
-                };
-            }
-            "text-decoration" | "text-decoration-line" => {
-                let vl = val.to_ascii_lowercase();
-                if vl.contains("underline") {
-                    style.underline = true;
-                }
-                if vl.contains("line-through") {
-                    style.line_through = true;
-                }
-                if vl == "none" {
-                    style.underline = false;
-                    style.line_through = false;
-                }
-            }
-            "text-transform" => {
-                style.text_transform = match val.to_ascii_lowercase().as_str() {
-                    "uppercase" => Some(TextTransform::Uppercase),
-                    "lowercase" => Some(TextTransform::Lowercase),
-                    "capitalize" => Some(TextTransform::Capitalize),
-                    "none" => None,
-                    _ => style.text_transform,
-                };
-            }
-            "text-indent" => {
-                if let Some(ind) = parse_css_length(val, current_fs, column_px) {
-                    style.text_indent_px = Some(ind.max(0.0));
-                }
-            }
-            "line-height" => {
-                if let Ok(mult) = val.parse::<f32>() {
-                    style.line_height_px = Some((mult * current_fs).clamp(10.0, 120.0));
-                } else if let Some(lh) = parse_css_length(val, current_fs, current_fs) {
-                    style.line_height_px = Some(lh.clamp(10.0, 120.0));
-                }
-            }
-            "margin" => {
-                let m = parse_four_lengths(val, current_fs, column_px);
-                for i in 0..4 {
-                    if m[i].is_some() {
-                        style.margin[i] = m[i];
-                    }
-                }
-            }
-            "margin-top" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.margin[0] = Some(v);
-                }
-            }
-            "margin-right" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.margin[1] = Some(v);
-                }
-            }
-            "margin-bottom" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.margin[2] = Some(v);
-                }
-            }
-            "margin-left" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.margin[3] = Some(v);
-                }
-            }
-            "padding" => {
-                let p = parse_four_lengths(val, current_fs, column_px);
-                for i in 0..4 {
-                    if p[i].is_some() {
-                        style.padding[i] = p[i];
-                    }
-                }
-            }
-            "padding-top" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.padding[0] = Some(v);
-                }
-            }
-            "padding-right" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.padding[1] = Some(v);
-                }
-            }
-            "padding-bottom" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.padding[2] = Some(v);
-                }
-            }
-            "padding-left" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.padding[3] = Some(v);
-                }
-            }
-            "border" => {
-                let (w, c) = parse_border_shorthand(val, current_fs);
-                let c = c.map(|col| adapt_border_for_theme(col, theme, palette));
-                style.border_widths = [w, w, w, w];
-                style.border_colors = [c, c, c, c];
-            }
-            "border-top" => {
-                let (w, c) = parse_border_shorthand(val, current_fs);
-                style.border_widths[0] = w;
-                style.border_colors[0] = c.map(|col| adapt_border_for_theme(col, theme, palette));
-            }
-            "border-right" => {
-                let (w, c) = parse_border_shorthand(val, current_fs);
-                style.border_widths[1] = w;
-                style.border_colors[1] = c.map(|col| adapt_border_for_theme(col, theme, palette));
-            }
-            "border-bottom" => {
-                let (w, c) = parse_border_shorthand(val, current_fs);
-                style.border_widths[2] = w;
-                style.border_colors[2] = c.map(|col| adapt_border_for_theme(col, theme, palette));
-            }
-            "border-left" => {
-                let (w, c) = parse_border_shorthand(val, current_fs);
-                style.border_widths[3] = w;
-                style.border_colors[3] = c.map(|col| adapt_border_for_theme(col, theme, palette));
-            }
-            "border-color" => {
-                if let Some(c) = parse_css_color(val) {
-                    let c = adapt_border_for_theme(c, theme, palette);
-                    style.border_colors = [Some(c), Some(c), Some(c), Some(c)];
-                }
-            }
-            "border-radius" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.border_radius = Some(v.max(0.0));
-                }
-            }
-            "width" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.width_px = Some(v.max(0.0));
-                }
-            }
-            "max-width" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.max_width_px = Some(v.max(0.0));
-                }
-            }
-            "height" => {
-                if let Some(v) = parse_css_length(val, current_fs, column_px) {
-                    style.height_px = Some(v.max(0.0));
-                }
-            }
-            "direction" => {
-                if val.eq_ignore_ascii_case("rtl") {
-                    style.rtl = Some(true);
-                } else if val.eq_ignore_ascii_case("ltr") {
-                    style.rtl = Some(false);
-                }
-            }
-            "font-variant" => {
-                if val.to_ascii_lowercase().contains("small-caps") {
-                    style.small_caps = true;
-                }
-            }
-            "float" => match val.to_ascii_lowercase().as_str() {
-                "left" => style.float_dir = Some(FloatDir::Left),
-                "right" => style.float_dir = Some(FloatDir::Right),
-                "none" => style.float_dir = None,
-                _ => {}
-            },
-            _ => {}
         }
+        "background-color" | "background" => {
+            for tok in val.split_whitespace() {
+                if let Some(c) = parse_css_color(tok) {
+                    style.background_color = adapt_bg_for_theme(c, theme, palette);
+                    break;
+                }
+            }
+        }
+        "font-size" => {
+            let vl = val.to_ascii_lowercase();
+            let fs = match vl.as_str() {
+                "xx-small" => Some(base_font_size * 0.6),
+                "x-small" => Some(base_font_size * 0.75),
+                "small" | "smaller" => Some(current_fs * 0.85),
+                "medium" => Some(base_font_size),
+                "large" | "larger" => Some(current_fs * 1.2),
+                "x-large" => Some(base_font_size * 1.5),
+                "xx-large" => Some(base_font_size * 2.0),
+                _ => parse_css_length(val, current_fs, current_fs),
+            };
+            if let Some(px_val) = fs {
+                style.font_size_px = Some(px_val.clamp(8.0, 96.0));
+            }
+        }
+        "font-weight" => {
+            let vl = val.to_ascii_lowercase();
+            style.font_weight = match vl.as_str() {
+                "bold" | "bolder" | "700" | "800" | "900" => Some(FontWeight::BOLD),
+                "600" => Some(FontWeight::SEMIBOLD),
+                "500" => Some(FontWeight::MEDIUM),
+                "normal" | "400" => Some(FontWeight::NORMAL),
+                "light" | "lighter" | "300" | "200" | "100" => Some(FontWeight::LIGHT),
+                _ => None,
+            };
+        }
+        "font-style" => {
+            let vl = val.to_ascii_lowercase();
+            style.font_style = match vl.as_str() {
+                "italic" | "oblique" => Some(FontStyle::Italic),
+                "normal" => Some(FontStyle::Normal),
+                _ => None,
+            };
+        }
+        "font-family" => {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("mono") || lower.contains("consolas") || lower.contains("courier") {
+                style.font_family = Some(resolve_font_family("monospace"));
+            } else if let Some(first) = val.split(',').next() {
+                let clean = first.trim().trim_matches(['"', '\'']).trim();
+                let cl = clean.to_ascii_lowercase();
+                if !clean.is_empty()
+                    && !matches!(
+                        cl.as_str(),
+                        "serif" | "sans-serif" | "inherit" | "initial" | "unset" | "default"
+                    )
+                {
+                    style.font_family = Some(clean.to_string());
+                }
+            }
+        }
+        "text-align" => {
+            style.text_align = match val.to_ascii_lowercase().as_str() {
+                "center" => Some(TextAlign::Center),
+                "right" | "end" => Some(TextAlign::Right),
+                "left" | "start" | "justify" => Some(TextAlign::Left),
+                _ => None,
+            };
+        }
+        "text-decoration" | "text-decoration-line" => {
+            let vl = val.to_ascii_lowercase();
+            if vl.contains("underline") {
+                style.underline = true;
+            }
+            if vl.contains("line-through") {
+                style.line_through = true;
+            }
+            if vl == "none" {
+                style.underline = false;
+                style.line_through = false;
+            }
+        }
+        "text-transform" => {
+            style.text_transform = match val.to_ascii_lowercase().as_str() {
+                "uppercase" => Some(TextTransform::Uppercase),
+                "lowercase" => Some(TextTransform::Lowercase),
+                "capitalize" => Some(TextTransform::Capitalize),
+                "none" => None,
+                _ => style.text_transform,
+            };
+        }
+        "text-indent" => {
+            if let Some(ind) = parse_css_length(val, current_fs, column_px) {
+                style.text_indent_px = Some(ind.max(0.0));
+            }
+        }
+        "line-height" => {
+            if let Ok(mult) = val.parse::<f32>() {
+                style.line_height_px = Some((mult * current_fs).clamp(10.0, 120.0));
+            } else if let Some(lh) = parse_css_length(val, current_fs, current_fs) {
+                style.line_height_px = Some(lh.clamp(10.0, 120.0));
+            }
+        }
+        "margin" => {
+            let m = parse_four_lengths(val, current_fs, column_px);
+            for i in 0..4 {
+                if m[i].is_some() {
+                    style.margin[i] = m[i];
+                }
+            }
+        }
+        "margin-top" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.margin[0] = Some(v);
+            }
+        }
+        "margin-right" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.margin[1] = Some(v);
+            }
+        }
+        "margin-bottom" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.margin[2] = Some(v);
+            }
+        }
+        "margin-left" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.margin[3] = Some(v);
+            }
+        }
+        "padding" => {
+            let p = parse_four_lengths(val, current_fs, column_px);
+            for i in 0..4 {
+                if p[i].is_some() {
+                    style.padding[i] = p[i];
+                }
+            }
+        }
+        "padding-top" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.padding[0] = Some(v);
+            }
+        }
+        "padding-right" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.padding[1] = Some(v);
+            }
+        }
+        "padding-bottom" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.padding[2] = Some(v);
+            }
+        }
+        "padding-left" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.padding[3] = Some(v);
+            }
+        }
+        "border" => {
+            let (w, c) = parse_border_shorthand(val, current_fs);
+            let c = c.map(|col| adapt_border_for_theme(col, theme, palette));
+            style.border_widths = [w, w, w, w];
+            style.border_colors = [c, c, c, c];
+        }
+        "border-top" => {
+            let (w, c) = parse_border_shorthand(val, current_fs);
+            style.border_widths[0] = w;
+            style.border_colors[0] = c.map(|col| adapt_border_for_theme(col, theme, palette));
+        }
+        "border-right" => {
+            let (w, c) = parse_border_shorthand(val, current_fs);
+            style.border_widths[1] = w;
+            style.border_colors[1] = c.map(|col| adapt_border_for_theme(col, theme, palette));
+        }
+        "border-bottom" => {
+            let (w, c) = parse_border_shorthand(val, current_fs);
+            style.border_widths[2] = w;
+            style.border_colors[2] = c.map(|col| adapt_border_for_theme(col, theme, palette));
+        }
+        "border-left" => {
+            let (w, c) = parse_border_shorthand(val, current_fs);
+            style.border_widths[3] = w;
+            style.border_colors[3] = c.map(|col| adapt_border_for_theme(col, theme, palette));
+        }
+        "border-color" => {
+            if let Some(c) = parse_css_color(val) {
+                let c = adapt_border_for_theme(c, theme, palette);
+                style.border_colors = [Some(c), Some(c), Some(c), Some(c)];
+            }
+        }
+        "border-radius" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.border_radius = Some(v.max(0.0));
+            }
+        }
+        "width" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.width_px = Some(v.max(0.0));
+            }
+        }
+        "max-width" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.max_width_px = Some(v.max(0.0));
+            }
+        }
+        "height" => {
+            if let Some(v) = parse_css_length(val, current_fs, column_px) {
+                style.height_px = Some(v.max(0.0));
+            }
+        }
+        "direction" => {
+            if val.eq_ignore_ascii_case("rtl") {
+                style.rtl = Some(true);
+            } else if val.eq_ignore_ascii_case("ltr") {
+                style.rtl = Some(false);
+            }
+        }
+        "font-variant" => {
+            if val.to_ascii_lowercase().contains("small-caps") {
+                style.small_caps = true;
+            }
+        }
+        "float" => match val.to_ascii_lowercase().as_str() {
+            "left" => style.float_dir = Some(FloatDir::Left),
+            "right" => style.float_dir = Some(FloatDir::Right),
+            "none" => style.float_dir = None,
+            _ => {}
+        },
+        _ => {}
     }
 }
 
@@ -762,12 +782,13 @@ where
         style.drop_cap = true;
     }
 
-    let cascade_css =
-        css_rules.matching_declarations(ancestors, prev_sibling, current_snap, is_first_child);
-    if !cascade_css.is_empty() {
-        apply_inline_css(
+    for (prop, val) in
+        css_rules.matching_declaration_pairs(ancestors, prev_sibling, current_snap, is_first_child)
+    {
+        apply_css_declaration(
             &mut style,
-            &cascade_css,
+            prop,
+            val,
             base_fs,
             cfg.column_px,
             cfg.theme,
@@ -1189,8 +1210,9 @@ fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
 
 /// Decode a `data:image/...;base64,...` URI into a cached `Arc<gpui::Image>`.
 pub fn decode_data_uri_image(src: &str, cache: &ImageCache) -> Option<Arc<Image>> {
+    let key = crate::library::simple_hash(src);
     if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(src)
+        && let Some(cached) = guard.get(&key)
     {
         return Some(cached.clone());
     }
@@ -1210,7 +1232,7 @@ pub fn decode_data_uri_image(src: &str, cache: &ImageCache) -> Option<Arc<Image>
         if guard.len() > 256 {
             guard.clear();
         }
-        guard.insert(src.to_string(), image.clone());
+        guard.insert(key, image.clone());
     }
     Some(image)
 }
@@ -1351,7 +1373,12 @@ impl Element for EbookTextBlock {
                     Point::new(layout_bounds.right(), end.y + lh),
                 )
             };
-            if let Ok(mut slot) = self.selection_anchor.lock() {
+            if !range.is_empty()
+                && let Ok(mut slot) = self.selection_anchor.lock()
+                && slot
+                    .as_ref()
+                    .is_none_or(|s| s.block_index == self.block_index)
+            {
                 *slot = Some(SelectionAnchor {
                     bounds: sel_rect,
                     block_index: self.block_index,
@@ -1466,9 +1493,14 @@ impl Element for EbookTextBlock {
 /// Pre-computed, frame-reusable display representation of a rendered ebook section.
 /// Building this once per `(section, render settings)` avoids re-walking the DOM,
 /// re-parsing inline CSS, and re-scanning annotations/search terms on every frame.
+type PageCache = std::cell::RefCell<Option<((i32, i32), Vec<Vec<PreparedNode>>)>>;
+type VirtualHeightsCache = std::cell::RefCell<Option<(i32, Vec<f32>)>>;
+
 #[derive(Clone)]
 pub struct PreparedDom {
     nodes: Vec<PreparedNode>,
+    page_cache: PageCache,
+    virtual_heights: VirtualHeightsCache,
 }
 
 #[derive(Clone)]
@@ -1780,7 +1812,11 @@ impl PreparedDom {
             ancestors: Vec::new(),
         };
         let nodes = walker.render_nodes_into_container(&dom.root_nodes, &root_style, false, None);
-        Self { nodes }
+        Self {
+            nodes,
+            page_cache: std::cell::RefCell::new(None),
+            virtual_heights: std::cell::RefCell::new(None),
+        }
     }
 
     /// Materialize this `PreparedDom` into a GPUI `AnyElement` tree for the current frame.
@@ -1895,6 +1931,24 @@ impl PreparedDom {
         selection_anchor: &SelectionAnchorSlot,
         last_link_pos: &LinkPosSlot,
     ) -> (AnyElement, usize) {
+        let key = (column_px.round() as i32, page_height_px.round() as i32);
+        {
+            let cache = self.page_cache.borrow();
+            if let Some((cached_key, pages)) = cache.as_ref()
+                && *cached_key == key
+            {
+                let total = pages.len().max(1);
+                let idx = page_idx.min(total - 1);
+                let children: Vec<AnyElement> = pages[idx]
+                    .iter()
+                    .map(|n| n.to_element(palette, on_link_click, selection_anchor, last_link_pos))
+                    .collect();
+                return (
+                    v_flex().w_full().children(children).into_any_element(),
+                    total,
+                );
+            }
+        }
         let pages = self.paginate(column_px, page_height_px);
         let total = pages.len().max(1);
         let idx = page_idx.min(total - 1);
@@ -1902,6 +1956,7 @@ impl PreparedDom {
             .iter()
             .map(|n| n.to_element(palette, on_link_click, selection_anchor, last_link_pos))
             .collect();
+        *self.page_cache.borrow_mut() = Some((key, pages));
         (
             v_flex().w_full().children(children).into_any_element(),
             total,
@@ -1927,14 +1982,32 @@ impl PreparedDom {
         let vis_top = (scroll_y - overscan).max(0.0);
         let vis_bot = scroll_y + viewport_h.max(400.0) + overscan;
 
+        let col_key = column_px.round() as i32;
+        let heights: Vec<f32> = {
+            let mut cache = self.virtual_heights.borrow_mut();
+            if let Some((k, cached)) = cache.as_ref()
+                && *k == col_key
+                && cached.len() == self.nodes.len()
+            {
+                cached.clone()
+            } else {
+                let computed: Vec<f32> = self
+                    .nodes
+                    .iter()
+                    .map(|n| estimate_node_height(n, column_px))
+                    .collect();
+                *cache = Some((col_key, computed.clone()));
+                computed
+            }
+        };
+
         let mut y = 0.0f32;
         let mut top_spacer = 0.0f32;
         let mut bottom_spacer = 0.0f32;
         let mut visible: Vec<AnyElement> = Vec::new();
         let mut started = false;
 
-        for node in &self.nodes {
-            let h = estimate_node_height(node, column_px);
+        for (node, &h) in self.nodes.iter().zip(heights.iter()) {
             let node_bot = y + h;
             if node_bot < vis_top {
                 top_spacer += h;
@@ -2615,7 +2688,7 @@ impl<'a> DomWalker<'a> {
 
     fn render_svg_node(&mut self, node: &DomNode, style: &CssBoxStyle) -> Option<PreparedNode> {
         let xml = serialize_dom_node_xml(node);
-        let key = format!("svg:{}", xml);
+        let key = crate::library::simple_hash(&format!("svg:{}", xml));
         if let Ok(guard) = self.cfg.image_cache.lock()
             && let Some(existing) = guard.get(&key)
         {
@@ -3148,6 +3221,22 @@ impl<'a> DomWalker<'a> {
                         } else {
                             link
                         };
+                        if let Some(before_txt) = self.css_rules.matching_pseudo_content(
+                            &self.ancestors,
+                            None,
+                            &c_snap,
+                            false,
+                            false,
+                        ) {
+                            flow.push_text(
+                                &before_txt,
+                                &cstyle,
+                                preserve_ws,
+                                clink,
+                                self.cfg.hyphenation,
+                                self.cfg.book_lang,
+                            );
+                        }
                         self.collect_inline_children(
                             children,
                             &cstyle,
@@ -3156,6 +3245,22 @@ impl<'a> DomWalker<'a> {
                             flow,
                             out,
                         );
+                        if let Some(after_txt) = self.css_rules.matching_pseudo_content(
+                            &self.ancestors,
+                            None,
+                            &c_snap,
+                            false,
+                            true,
+                        ) {
+                            flow.push_text(
+                                &after_txt,
+                                &cstyle,
+                                preserve_ws,
+                                clink,
+                                self.cfg.hyphenation,
+                                self.cfg.book_lang,
+                            );
+                        }
                     }
                 }
             }

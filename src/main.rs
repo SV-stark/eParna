@@ -1,40 +1,45 @@
 mod config;
 mod css_cascade;
+mod dialogs;
 mod export;
 mod html_utils;
 mod library;
+mod library_view;
 mod models;
 mod network;
 mod renderer;
-mod stardict;
+mod sidebar;
 mod ui_helpers;
 
 use base64::Engine as _;
 use ebook_rs::SearchResult;
 use gpui_kit::base::{TextSelection, h_flex, v_flex};
 use gpui_kit::component::{
-    Icon, IconName, Root, Sizable,
+    Icon, IconName, Root, Sizable, VirtualListScrollHandle,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
-    progress::Progress,
+    menu::DropdownMenu as _,
+    popover::Popover,
+    resizable::{h_resizable, resizable_panel},
     scroll::{ScrollableElement, Scrollbar},
-    select::{Select, SelectEvent, SelectState},
+    select::{SelectEvent, SelectState},
     separator::Separator,
     spinner::Spinner,
     tab::{Tab, TabBar},
-    tag::Tag,
     text::TextView,
-    theme::{Theme, ThemeMode},
+    theme::{ActiveTheme, Theme, ThemeMode},
 };
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::config::{load_state, save_state};
+use crate::config::{load_library_index, load_state, save_library_index, save_state};
 use crate::export::{
-    build_sync_state, export_book_bytes, format_annotations_markdown, format_annotations_w3c_json,
-    format_book_info, format_citations, format_validation, is_supported_output_format,
-    merge_sync_state, optimize_book_epub3, sanitize_filename,
+    build_sync_state, default_export_options, default_export_pipeline,
+    export_book_bytes_with_pipeline, export_koreader_progress, format_annotations_markdown,
+    format_annotations_w3c_json, format_book_info, format_citations, format_validation,
+    import_koreader_progress, merge_sync_state, optimize_book_epub3, sanitize_filename,
+    sort_annotations_by_cfi,
 };
 use crate::html_utils::*;
 use crate::library::*;
@@ -44,14 +49,49 @@ use crate::renderer::{
     ImageCache, LinkPosSlot, PreparedDom, ProgressScrubber, RenderConfig, SelectionAnchorSlot,
     is_palette_dark,
 };
-use crate::stardict::StarDict;
 use crate::ui_helpers::*;
 
-fn pick_ebook_file() -> Option<PathBuf> {
+pub(crate) fn pick_ebook_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Ebook", SUPPORTED_EXTENSIONS)
         .pick_file()
 }
+
+#[derive(Clone)]
+enum CpEntry {
+    Jump(usize),
+    TocJump(usize, usize),
+    Theme(String),
+    Action(&'static str),
+}
+
+gpui_kit::actions!(
+    eparna,
+    [
+        BookInfo,
+        ShowXRay,
+        ValidateBook,
+        ShowCitations,
+        OpenExport,
+        OptimizeEpub,
+        ExportNotes,
+        CopySelection,
+        ToggleRtl,
+        OpenFile,
+        ToggleFullscreen,
+        NewWindow,
+        ExportSync,
+        ImportSync,
+        ExportKoreader,
+        ImportKoreader,
+        ShowShortcuts,
+        ToggleFindBar,
+        ToggleBookmark,
+        ToggleCommandPalette,
+        ToggleZenMode,
+        ToggleSidebar,
+    ]
+);
 
 fn notify_simple(window: &mut Window, cx: &mut Context<ReaderView>, title: &str, message: String) {
     use gpui_kit::component::WindowExt;
@@ -70,6 +110,27 @@ fn sanitize_theme_for(theme: &str) -> Option<ebook_rs::ThemeMode> {
         "E-Ink" => Some(ebook_rs::ThemeMode::HighContrast),
         _ => None,
     }
+}
+
+fn prepare_section_dom(
+    processed_html: &str,
+    book: &ebook_rs::Book,
+    full_path: &str,
+    theme_mode: Option<ebook_rs::ThemeMode>,
+    bionic_reading: bool,
+) -> ebook_rs::EbookDomTree {
+    let inlined_svg = inline_svg_images(processed_html, book, full_path);
+    let sanitize_opts = ebook_rs::SanitizeOptions {
+        remap_colors_for_theme: theme_mode,
+        ..Default::default()
+    };
+    let sanitized = ebook_rs::sanitize_xhtml(&inlined_svg, &sanitize_opts);
+    let final_html = if bionic_reading {
+        ebook_rs::transform_bionic_reading(&sanitized)
+    } else {
+        sanitized
+    };
+    ebook_rs::EbookDomTree::parse(&final_html)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -97,147 +158,144 @@ type AnnotationCacheSig = (
     Option<(usize, usize)>,
 );
 
-struct ReaderView {
-    state: PersistedState,
-    show_library: bool,
+pub(crate) type PrewarmedDomSlot = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            usize,
+            Option<ebook_rs::ThemeMode>,
+            bool,
+            ebook_rs::EbookDomTree,
+        )>,
+    >,
+>;
 
-    book: Option<std::sync::Arc<ebook_rs::Book>>,
-    book_pool: std::sync::Arc<ebook_rs::BookPool>,
-    book_path: Option<PathBuf>,
-    current: usize,
-    html: String,
+pub(crate) struct ReaderView {
+    pub(crate) state: PersistedState,
+    pub(crate) show_library: bool,
 
-    toc_items: Vec<TocItem>,
-    landmarks: Vec<LandmarkItem>,
-    toc_state: Option<Entity<SelectState<Vec<String>>>>,
-    active_toc_index: Option<usize>,
+    pub(crate) book: Option<std::sync::Arc<ebook_rs::Book>>,
+    pub(crate) book_pool: std::sync::Arc<ebook_rs::BookPool>,
+    pub(crate) library_index: ebook_rs::LibraryIndex,
+    pub(crate) library_list_scroll: VirtualListScrollHandle,
+    pub(crate) book_path: Option<PathBuf>,
+    pub(crate) current: usize,
+    pub(crate) html: String,
 
-    sidebar_mode: SidebarMode,
-    search_input: Entity<InputState>,
-    goto_input: Entity<InputState>,
-    search_results: Vec<SearchResult>,
+    pub(crate) toc_items: Vec<TocItem>,
+    pub(crate) landmarks: Vec<LandmarkItem>,
+    pub(crate) toc_state: Option<Entity<SelectState<Vec<String>>>>,
+    pub(crate) active_toc_index: Option<usize>,
 
-    bookmarks: Vec<usize>,
-    bookmark_state: Option<Entity<SelectState<Vec<String>>>>,
+    pub(crate) sidebar_mode: SidebarMode,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search_results: Vec<SearchResult>,
 
-    annotations: Vec<Annotation>,
-    annotation_input: Entity<InputState>,
+    pub(crate) bookmarks: Vec<usize>,
+    pub(crate) bookmark_state: Option<Entity<SelectState<Vec<String>>>>,
 
-    font_size: f32,
-    line_height: f32,
-    margin: f32,
-    max_width: f32,
-    justify: bool,
-    text_align: String,
-    font_family: String,
-    two_page: bool,
-    theme: String,
-    dark: bool,
-    custom_bg: String,
-    custom_fg: String,
-    custom_bg_input: Entity<InputState>,
-    custom_fg_input: Entity<InputState>,
+    pub(crate) annotations: Vec<Annotation>,
+    pub(crate) annotation_input: Entity<InputState>,
 
-    library_search_input: Entity<InputState>,
-    library_sort: usize,
-    library_favorites_only: bool,
-    opds_url_input: Entity<InputState>,
-    opds_entries: Vec<(String, String)>,
-    opds_status: String,
-    opds_expanded: bool,
+    pub(crate) font_size: f32,
+    pub(crate) line_height: f32,
+    pub(crate) margin: f32,
+    pub(crate) max_width: f32,
+    pub(crate) justify: bool,
+    pub(crate) text_align: String,
+    pub(crate) font_family: String,
+    pub(crate) two_page: bool,
+    pub(crate) theme: String,
+    pub(crate) dark: bool,
+    pub(crate) custom_bg: String,
+    pub(crate) custom_fg: String,
+    pub(crate) custom_bg_input: Entity<InputState>,
+    pub(crate) custom_fg_input: Entity<InputState>,
 
-    dictionary_input: Entity<InputState>,
-    dictionary_result: String,
-    stardict: Option<StarDict>,
-    stardict_name: String,
-    dict_registry: ebook_rs::DictionaryRegistry,
-    ade_pages: Vec<ebook_rs::AdePageEntry>,
-    bionic_reading: bool,
-    paginated_mode: bool,
-    current_page: usize,
-    total_pages: usize,
-    hyphenation: bool,
-    book_lang: String,
-    loaded_font_books: HashSet<String>,
-    prewarmed_dom: std::sync::Arc<std::sync::Mutex<Option<(usize, ebook_rs::EbookDomTree)>>>,
+    pub(crate) library_search_input: Entity<InputState>,
+    pub(crate) library_sort: usize,
+    pub(crate) library_favorites_only: bool,
+    pub(crate) opds_url_input: Entity<InputState>,
+    pub(crate) opds_entries: Vec<(String, String)>,
+    pub(crate) opds_status: String,
+    pub(crate) opds_expanded: bool,
 
-    search_regex: bool,
-    search_case_sensitive: bool,
-    toc_search_input: Entity<InputState>,
-    toc_matches: Vec<(String, String, usize)>,
-    covers: HashMap<String, String>,
-    covers_backfilled: bool,
+    pub(crate) dictionary_input: Entity<InputState>,
+    pub(crate) dictionary_result: String,
+    pub(crate) stardict_name: String,
+    pub(crate) dict_registry: ebook_rs::DictionaryRegistry,
+    pub(crate) ade_pages: Vec<ebook_rs::AdePageEntry>,
+    pub(crate) bionic_reading: bool,
+    pub(crate) paginated_mode: bool,
+    pub(crate) current_page: usize,
+    pub(crate) total_pages: usize,
+    pub(crate) hyphenation: bool,
+    pub(crate) book_lang: String,
+    pub(crate) loaded_font_books: HashSet<String>,
+    pub(crate) prewarmed_dom: PrewarmedDomSlot,
 
-    selection_status: String,
-    reading_start: std::time::Instant,
+    pub(crate) search_regex: bool,
+    pub(crate) search_case_sensitive: bool,
+    pub(crate) toc_search_input: Entity<InputState>,
+    pub(crate) toc_matches: Vec<(String, String, usize)>,
+    pub(crate) covers: HashMap<String, String>,
+    pub(crate) covers_backfilled: bool,
 
-    panel: Panel,
-    modal: Option<Modal>,
-    xray_modal: Option<ebook_rs::XRayIndex>,
-    footnote_popover: Option<(String, String, Option<Point<Pixels>>)>,
+    pub(crate) selection_status: String,
+    pub(crate) reading_start: std::time::Instant,
 
-    passphrase_pending: Option<PathBuf>,
-    passphrase_input: Entity<InputState>,
-    passphrase_error: String,
-    passphrase_modal: bool,
+    pub(crate) panel: Panel,
+    pub(crate) footnote_popover: Option<(String, String, Option<Point<Pixels>>)>,
 
-    fullscreen: bool,
+    pub(crate) passphrase_pending: Option<PathBuf>,
+    pub(crate) passphrase_input: Entity<InputState>,
+    pub(crate) passphrase_error: String,
 
-    // In-page search & highlighting
-    find_in_page_input: Entity<InputState>,
-    show_find_bar: bool,
-    active_search_query: String,
+    pub(crate) fullscreen: bool,
 
-    // Manga & Arabic/Hebrew Right-to-Left (RTL) reading flow
-    rtl_mode: bool,
+    pub(crate) find_in_page_input: Entity<InputState>,
+    pub(crate) show_find_bar: bool,
+    pub(crate) active_search_query: String,
 
-    // Highlight color selection: yellow, green, blue, pink, purple
-    highlight_color: String,
-    highlight_style: String,
-    selection_anchor: SelectionAnchorSlot,
-    last_link_pos: LinkPosSlot,
+    pub(crate) rtl_mode: bool,
 
-    // Library shelf filter: 0 = All, 1 = Reading, 2 = Favorites, 3 = Finished, 4 = Want to Read
-    library_shelf_filter: usize,
+    pub(crate) highlight_color: String,
+    pub(crate) highlight_style: String,
+    pub(crate) selection_anchor: SelectionAnchorSlot,
+    pub(crate) last_link_pos: LinkPosSlot,
 
-    // Distraction-free / Zen mode
-    zen_mode: bool,
-
-    // Navigation history stack for jump-back (e.g. after following footnotes or links)
-    nav_history: Vec<usize>,
-
-    // Per-section / per-column cached render state
-    cached_word_count: usize,
-    cached_progress: f32,
-    cached_book_progress: Option<ebook_rs::BookProgress>,
-    cached_footnotes: Vec<ebook_rs::footnote::Footnote>,
-    pending_scroll_fraction: Option<f32>,
-    busy_message: Option<String>,
-    command_palette_open: bool,
-    command_palette_input: Entity<InputState>,
-    section_start_pct: f32,
-    section_end_pct: f32,
-    chapter_ticks: Vec<f32>,
-    scroll_handle: ScrollHandle,
-    cached_constrained_html: String,
-    cached_column_px: f32,
-    cached_dom: Option<ebook_rs::EbookDomTree>,
-    cached_dom2: Option<(usize, ebook_rs::EbookDomTree)>,
-    prepared_render_cache:
+    pub(crate) library_shelf_filter: usize,
+    pub(crate) zen_mode: bool,
+    pub(crate) nav_history: Vec<usize>,
+    pub(crate) cached_word_count: usize,
+    pub(crate) cached_progress: f32,
+    pub(crate) cached_book_progress: Option<ebook_rs::BookProgress>,
+    pub(crate) cached_footnotes: Vec<ebook_rs::footnote::Footnote>,
+    pub(crate) pending_scroll_fraction: Option<f32>,
+    pub(crate) busy_message: Option<String>,
+    pub(crate) command_palette_open: bool,
+    pub(crate) command_palette_selected: usize,
+    pub(crate) command_palette_input: Entity<InputState>,
+    pub(crate) section_start_pct: f32,
+    pub(crate) section_end_pct: f32,
+    pub(crate) chapter_ticks: Vec<f32>,
+    pub(crate) scroll_handle: ScrollHandle,
+    pub(crate) cached_constrained_html: String,
+    pub(crate) cached_column_px: f32,
+    pub(crate) cached_dom: Option<ebook_rs::EbookDomTree>,
+    pub(crate) cached_dom2: Option<(usize, ebook_rs::EbookDomTree)>,
+    pub(crate) prepared_render_cache:
         std::cell::RefCell<HashMap<usize, (PreparedRenderCacheKey, PreparedDom)>>,
-    image_cache: ImageCache,
+    pub(crate) image_cache: ImageCache,
 
-    // Resizable & collapsible sidebar, export format picker, synced gpui-kit theme mode
-    sidebar_open: bool,
-    sidebar_width: f32,
-    export_modal: bool,
-    synced_dark_mode: Option<bool>,
-    focus_handle: FocusHandle,
-    tts_engine: Option<tts::Tts>,
-    tts_speaking: bool,
-    tts_rate: f32,
-    tts_text: String,
-    tts_active_snippet: Option<String>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) synced_dark_mode: Option<bool>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) tts_engine: Option<tts::Tts>,
+    pub(crate) tts_speaking: bool,
+    pub(crate) tts_rate: f32,
+    pub(crate) tts_text: String,
+    pub(crate) tts_active_snippet: Option<String>,
 }
 
 impl ReaderView {
@@ -382,26 +440,25 @@ impl ReaderView {
         window.set_window_title("eParna");
         let st = load_state();
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search in book..."));
-        let goto_input = cx.new(|cx| InputState::new(window, cx).placeholder("Section #"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in book\u{2026}"));
         let opds_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("OPDS catalog URL"));
         let library_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter library..."));
-        let dictionary_input = cx.new(|cx| InputState::new(window, cx).placeholder("Word..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter library\u{2026}"));
+        let dictionary_input = cx.new(|cx| InputState::new(window, cx).placeholder("Word\u{2026}"));
         let toc_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find in TOC..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in TOC\u{2026}"));
         let annotation_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Add a note..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a note\u{2026}"));
         let passphrase_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Passphrase..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Passphrase\u{2026}"));
         let custom_bg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#ffffff"));
         let custom_fg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#202020"));
         let find_in_page_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find in current chapter..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in current chapter\u{2026}"));
         let command_palette_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Jump to chapter, landmark, theme, or action...")
+                .placeholder("Jump to chapter, landmark, theme, or action\u{2026}")
         });
 
         let sidebar_open = st.sidebar_open;
@@ -422,8 +479,8 @@ impl ReaderView {
             dark: st.dark,
             custom_bg: st.custom_bg.clone(),
             custom_fg: st.custom_fg.clone(),
-            custom_bg_input,
-            custom_fg_input,
+            custom_bg_input: custom_bg_input.clone(),
+            custom_fg_input: custom_fg_input.clone(),
             state: st,
             show_library: true,
             book: None,
@@ -432,6 +489,8 @@ impl ReaderView {
                 max_bytes: 256 * 1024 * 1024,
                 idle_ttl: Some(std::time::Duration::from_secs(900)),
             })),
+            library_index: load_library_index(),
+            library_list_scroll: VirtualListScrollHandle::new(),
             book_path: None,
             current: 0,
             html: String::new(),
@@ -441,7 +500,6 @@ impl ReaderView {
             active_toc_index: None,
             sidebar_mode: SidebarMode::Contents,
             search_input,
-            goto_input,
             search_results: Vec::new(),
             bookmarks: Vec::new(),
             bookmark_state: None,
@@ -457,7 +515,6 @@ impl ReaderView {
             opds_expanded: false,
             dictionary_input,
             dictionary_result: String::new(),
-            stardict: None,
             stardict_name: String::new(),
             dict_registry: ebook_rs::DictionaryRegistry::new(),
             ade_pages: Vec::new(),
@@ -475,15 +532,12 @@ impl ReaderView {
             passphrase_pending: None,
             passphrase_input,
             passphrase_error: String::new(),
-            passphrase_modal: false,
             toc_matches: Vec::new(),
             covers: HashMap::new(),
             covers_backfilled: false,
             selection_status: String::new(),
             reading_start: std::time::Instant::now(),
             panel: Panel::None,
-            modal: None,
-            xray_modal: None,
             footnote_popover: None,
             find_in_page_input,
             show_find_bar: false,
@@ -503,6 +557,7 @@ impl ReaderView {
             pending_scroll_fraction: None,
             busy_message: None,
             command_palette_open: false,
+            command_palette_selected: 0,
             command_palette_input,
             section_start_pct: 0.0,
             section_end_pct: 100.0,
@@ -516,7 +571,6 @@ impl ReaderView {
             image_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             sidebar_open,
             sidebar_width,
-            export_modal: false,
             synced_dark_mode: None,
             focus_handle: cx.focus_handle(),
             tts_engine: None,
@@ -525,6 +579,36 @@ impl ReaderView {
             tts_text: String::new(),
             tts_active_snippet: None,
         };
+
+        cx.observe(&custom_bg_input, |view, input, cx| {
+            let val = input.read(cx).value().to_string();
+            if val != view.custom_bg {
+                view.custom_bg = val;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&custom_fg_input, |view, input, cx| {
+            let val = input.read(cx).value().to_string();
+            if val != view.custom_fg {
+                view.custom_fg = val;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let init_palette = view.theme_palette();
+        let init_dark = is_palette_dark(&view.theme, &init_palette);
+        view.synced_dark_mode = Some(init_dark);
+        Theme::change(
+            if init_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
 
         view.focus_handle.focus(window, cx);
 
@@ -537,7 +621,12 @@ impl ReaderView {
         view
     }
 
-    fn scan_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn scan_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing_paths: HashSet<String> =
             self.state.recent.iter().map(|r| r.path.clone()).collect();
         let existing_hashes: HashSet<String> = self
@@ -551,16 +640,27 @@ impl ReaderView {
         notify_simple(
             window,
             cx,
-            "Scanning Folder",
-            format!("Scanning {} in the background...", folder.display()),
+            "Scanning folder",
+            format!("Scanning {} in the background\u{2026}", folder.display()),
         );
 
+        let mut idx_bg = self.library_index.clone();
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
-            let scanned = bg
-                .spawn(async move { scan_folder_books(folder, existing_paths, existing_hashes) })
+            let (scanned, idx_bg) = bg
+                .spawn(async move {
+                    let s = scan_folder_with_index(
+                        folder,
+                        existing_paths,
+                        existing_hashes,
+                        &mut idx_bg,
+                    );
+                    (s, idx_bg)
+                })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {
+                view.library_index = idx_bg;
+                save_library_index(&view.library_index);
                 let added = merge_scanned_books(&mut view.state.recent, scanned);
                 if added > 0 {
                     view.save_state();
@@ -585,7 +685,7 @@ impl ReaderView {
         .detach();
     }
 
-    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open_file_inner(path, None, window, cx);
     }
 
@@ -601,7 +701,7 @@ impl ReaderView {
             .and_then(|s| s.to_str())
             .unwrap_or("eBook")
             .to_string();
-        self.busy_message = Some(format!("Opening {label}…"));
+        self.busy_message = Some(format!("Opening {label}â€¦"));
         cx.notify();
 
         let bg = cx.background_executor().clone();
@@ -618,13 +718,13 @@ impl ReaderView {
                         key_str.clone()
                     };
                     let book = pool_bg.get_or_load_with(&pool_key, || {
-                        let book_result: Result<ebook_rs::Book, ebook_rs::EbookError> =
-                            if let Some(pp) = &passphrase_bg {
-                                ebook_rs::Book::from_file_with_passphrase(&path_bg, pp)
-                            } else {
-                                open_book_path(&path_bg)
-                            };
-                        let mut book = book_result?;
+                        let mut book = if let Some(pp) = &passphrase_bg {
+                            ebook_rs::Book::options()
+                                .passphrase(pp)
+                                .open_file(&path_bg)?
+                        } else {
+                            open_book_path(&path_bg)?
+                        };
                         book.layout_mut().asset_delivery =
                             ebook_rs::AssetDeliveryStrategy::InlinedStyle;
                         if book.locations().total_locations == 0 {
@@ -687,19 +787,15 @@ impl ReaderView {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        match e {
-                            ebook_rs::EbookError::DrmProtected(_) if passphrase.is_none() => {
-                                view.passphrase_pending = Some(path.clone());
-                                view.passphrase_error = msg;
-                                view.passphrase_modal = true;
-                            }
-                            _ if passphrase.is_some() => {
-                                view.passphrase_error = msg;
-                                view.passphrase_modal = true;
-                            }
-                            _ => {
-                                notify_simple(window, cx, "Open failed", msg);
-                            }
+                        if e.is_drm() && passphrase.is_none() {
+                            view.passphrase_pending = Some(path.clone());
+                            view.passphrase_error = msg;
+                            view.open_passphrase_dialog(window, cx);
+                        } else if passphrase.is_some() {
+                            view.passphrase_error = msg;
+                            view.open_passphrase_dialog(window, cx);
+                        } else {
+                            notify_simple(window, cx, "Open failed", msg);
                         }
                     }
                 }
@@ -726,7 +822,7 @@ impl ReaderView {
         self.focus_handle.focus(window, cx);
         self.ade_pages = ade_pages;
         let title = book.metadata().title.clone();
-        window.set_window_title(&format!("{} — eParna", title));
+        window.set_window_title(&format!("{} â€” eParna", title));
 
         // Detect Manga / Comic Right-to-Left (RTL) reading flow and book language
         self.rtl_mode = book.metadata().direction == ebook_rs::PageProgressionDirection::Rtl;
@@ -738,26 +834,42 @@ impl ReaderView {
         let format = detect_format_label(&path);
         let total = book.sections().len();
         let key = path.to_string_lossy().to_string();
+        let prev_len = self.library_index.len();
+        index_book_into(&mut self.library_index, &path, &book);
+        if self.library_index.len() != prev_len {
+            save_library_index(&self.library_index);
+        }
         if !self.loaded_font_books.contains(&key) {
             self.loaded_font_books.insert(key.clone());
             let mut font_blobs: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
+            let mut webfont_blobs: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
             let mut total_bytes = 0usize;
             for item in book.manifest().values() {
                 let lower = item.full_path.to_ascii_lowercase();
-                if (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+                let is_sfnt = lower.ends_with(".ttf") || lower.ends_with(".otf");
+                let is_webfont = lower.ends_with(".woff") || lower.ends_with(".woff2");
+                if (is_sfnt || is_webfont)
                     && let Ok((bytes, _)) = book.get_resource_bytes(&item.full_path)
                     && !bytes.is_empty()
                     && total_bytes + bytes.len() <= 32 * 1024 * 1024
                 {
                     total_bytes += bytes.len();
-                    font_blobs.push(std::borrow::Cow::Owned(bytes));
-                    if font_blobs.len() >= 24 {
+                    let blob = std::borrow::Cow::Owned(bytes);
+                    if is_sfnt {
+                        font_blobs.push(blob);
+                    } else {
+                        webfont_blobs.push(blob);
+                    }
+                    if font_blobs.len() + webfont_blobs.len() >= 24 {
                         break;
                     }
                 }
             }
             if !font_blobs.is_empty() {
                 let _ = cx.text_system().add_fonts(font_blobs);
+            }
+            for wf in webfont_blobs {
+                let _ = cx.text_system().add_fonts(vec![wf]);
             }
         }
         let saved = self
@@ -953,13 +1065,17 @@ impl ReaderView {
         self.cached_constrained_html.clear();
         let column_px = (self.max_width - 2.0 * self.margin).max(160.0);
         if let Some(book) = &self.book {
+            let theme_mode = sanitize_theme_for(&self.theme);
+            let bionic_reading = self.bionic_reading;
             let prewarmed = self
                 .prewarmed_dom
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take())
-                .filter(|(idx, _)| *idx == self.current)
-                .map(|(_, d)| d);
+                .filter(|(idx, tm, br, _)| {
+                    *idx == self.current && *tm == theme_mode && *br == bionic_reading
+                })
+                .map(|(_, _, _, d)| d);
             match book.get_section(self.current) {
                 Ok(sec) => {
                     self.cached_word_count = book
@@ -970,25 +1086,16 @@ impl ReaderView {
                         .unwrap_or_else(|| sec.plain_text.split_whitespace().count());
                     self.tts_text = sec.plain_text.clone();
                     self.cached_footnotes = book.footnotes_for_section(self.current);
-                    if let Some(dom) = prewarmed
-                        && !self.bionic_reading
-                        && sanitize_theme_for(&self.theme).is_none()
-                    {
+                    if let Some(dom) = prewarmed {
                         self.cached_dom = Some(dom);
                     } else {
-                        let inlined_svg =
-                            inline_svg_images(&sec.processed_html, book, &sec.full_path);
-                        let sanitize_opts = ebook_rs::SanitizeOptions {
-                            remap_colors_for_theme: sanitize_theme_for(&self.theme),
-                            ..Default::default()
-                        };
-                        let sanitized = ebook_rs::sanitize_xhtml(&inlined_svg, &sanitize_opts);
-                        let final_html = if self.bionic_reading {
-                            ebook_rs::transform_bionic_reading(&sanitized)
-                        } else {
-                            sanitized
-                        };
-                        self.cached_dom = Some(ebook_rs::EbookDomTree::parse(&final_html));
+                        self.cached_dom = Some(prepare_section_dom(
+                            &sec.processed_html,
+                            book,
+                            &sec.full_path,
+                            theme_mode,
+                            bionic_reading,
+                        ));
                     }
                 }
                 Err(e) => {
@@ -1006,13 +1113,13 @@ impl ReaderView {
                 cx.background_executor()
                     .spawn(async move {
                         if let Ok(sec) = book_bg.get_section(next_sec) {
-                            let inlined =
-                                inline_svg_images(&sec.processed_html, &book_bg, &sec.full_path);
-                            let sanitized = ebook_rs::sanitize_xhtml(
-                                &inlined,
-                                &ebook_rs::SanitizeOptions::default(),
+                            let dom = prepare_section_dom(
+                                &sec.processed_html,
+                                &book_bg,
+                                &sec.full_path,
+                                theme_mode,
+                                bionic_reading,
                             );
-                            let dom = ebook_rs::EbookDomTree::parse(&sanitized);
                             // Pre-decode any data-URI images in the next section
                             fn warm_imgs(nodes: &[ebook_rs::DomNode], cache: &ImageCache) {
                                 for n in nodes {
@@ -1034,7 +1141,7 @@ impl ReaderView {
                             }
                             warm_imgs(&dom.root_nodes, &img_cache_bg);
                             if let Ok(mut slot) = prewarm_slot.lock() {
-                                *slot = Some((next_sec, dom));
+                                *slot = Some((next_sec, theme_mode, bionic_reading, dom));
                             }
                         }
                     })
@@ -1043,20 +1150,15 @@ impl ReaderView {
             if self.two_page
                 && let Ok(sec2) = book.get_section(self.current + 1)
             {
-                let inlined2 = inline_svg_images(&sec2.processed_html, book, &sec2.full_path);
-                let sanitize_opts = ebook_rs::SanitizeOptions {
-                    remap_colors_for_theme: sanitize_theme_for(&self.theme),
-                    ..Default::default()
-                };
-                let sanitized2 = ebook_rs::sanitize_xhtml(&inlined2, &sanitize_opts);
-                let final_html2 = if self.bionic_reading {
-                    ebook_rs::transform_bionic_reading(&sanitized2)
-                } else {
-                    sanitized2
-                };
                 self.cached_dom2 = Some((
                     self.current + 1,
-                    ebook_rs::EbookDomTree::parse(&final_html2),
+                    prepare_section_dom(
+                        &sec2.processed_html,
+                        book,
+                        &sec2.full_path,
+                        theme_mode,
+                        bionic_reading,
+                    ),
                 ));
             }
             if !book.sections().is_empty() {
@@ -1330,6 +1432,7 @@ impl ReaderView {
 
     fn push_annotation(&mut self, ann: Annotation, cx: &mut Context<Self>) {
         self.annotations.push(ann);
+        sort_annotations_by_cfi(&mut self.annotations);
         if let Some(path) = &self.book_path {
             let key = path.to_string_lossy().to_string();
             self.state.annotations.insert(key, self.annotations.clone());
@@ -1361,17 +1464,9 @@ impl ReaderView {
             cx.notify();
             return;
         }
-        if let Some(sd) = &self.stardict
-            && let Some(def) = sd.lookup(word)
-        {
-            self.dictionary_result = def;
-            self.sidebar_mode = SidebarMode::Dictionary;
-            cx.notify();
-            return;
-        }
 
         self.sidebar_mode = SidebarMode::Dictionary;
-        self.dictionary_result = format!("Looking up “{}”...", word);
+        self.dictionary_result = format!("Looking up \u{201c}{}\u{201d}\u{2026}", word);
         cx.notify();
 
         let word_owned = word.to_string();
@@ -1463,7 +1558,6 @@ impl ReaderView {
     fn go_library(&mut self, cx: &mut Context<Self>) {
         self.stop_tts();
         self.ade_pages.clear();
-        self.xray_modal = None;
         self.footnote_popover = None;
         self.show_library = true;
         self.load_covers(cx);
@@ -1492,896 +1586,13 @@ impl ReaderView {
         }
     }
 
-    fn render_library(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-        palette: ThemePalette,
-    ) -> AnyElement {
-        let on_open = cx.listener(|view, _ev, window, cx| {
-            if let Some(path) = pick_ebook_file() {
-                view.open_file(path, window, cx);
-            }
-        });
-        let on_scan = cx.listener(|view, _ev, window, cx| {
-            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                view.scan_folder(folder, window, cx);
-            }
-        });
-        let sort_label = match self.library_sort {
-            0 => "Recent",
-            1 => "Title",
-            _ => "Path",
-        };
-        let on_sort = cx.listener(|view, _ev, _w, cx| {
-            view.library_sort = (view.library_sort + 1) % 3;
-            cx.notify();
-        });
-
-        let is_list_view = self.state.library_view_mode == "list";
-        let is_dark = is_palette_dark(&self.theme, &palette);
-
-        let total_books = self.state.recent.len();
-        let reading_count = self
-            .state
-            .recent
-            .iter()
-            .filter(|r| r.status != "finished" && r.status != "want")
-            .count();
-        let fav_count = self.state.recent.iter().filter(|r| r.favorite).count();
-        let finished_count = self
-            .state
-            .recent
-            .iter()
-            .filter(|r| r.status == "finished" || (r.total > 0 && r.section + 1 >= r.total))
-            .count();
-        let want_count = self
-            .state
-            .recent
-            .iter()
-            .filter(|r| r.status == "want")
-            .count();
-
-        let header_subtitle = if total_books == 0 {
-            "eBook Reader".to_string()
-        } else if total_books == 1 {
-            "1 book".to_string()
-        } else {
-            format!("{total_books} books")
-        };
-
-        let header =
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .pb_3()
-                .border_b_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .id("lib-about")
-                        .cursor_pointer()
-                        .items_center()
-                        .gap_2p5()
-                        .on_click(cx.listener(|v, _, _, cx| v.show_about_modal(cx)))
-                        .child(div().w(px(32.0)).h(px(32.0)).overflow_hidden().child(
-                            TextView::html(
-                                "app-logo",
-                                format!(
-                                    "<img src=\"{}\" width=\"32\" height=\"32\"/>",
-                                    app_icon_data_uri()
-                                ),
-                            ),
-                        ))
-                        .child(
-                            v_flex()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("eParna"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.muted)
-                                        .child(header_subtitle),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("lib-theme-toggle")
-                                .small()
-                                .ghost()
-                                .icon(if is_dark {
-                                    IconName::Sun
-                                } else {
-                                    IconName::Moon
-                                })
-                                .tooltip(if is_dark {
-                                    "Switch to Light theme"
-                                } else {
-                                    "Switch to Dark theme"
-                                })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.set_theme(if is_dark { "Light" } else { "Dark" }, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("scanlib")
-                                .small()
-                                .outline()
-                                .icon(IconName::FolderOpen)
-                                .label("Scan folder\u{2026}")
-                                .on_click(on_scan),
-                        )
-                        .child(
-                            Button::new("openlib")
-                                .small()
-                                .primary()
-                                .icon(IconName::BookOpen)
-                                .label("Open file\u{2026}")
-                                .on_click(on_open),
-                        ),
-                );
-
-        let shelf_tabs = TabBar::new("lib-shelves")
-            .segmented()
-            .small()
-            .selected_index(self.library_shelf_filter)
-            .on_click(cx.listener(|v, &idx, _, cx| {
-                v.library_shelf_filter = idx;
-                cx.notify();
-            }))
-            .child(Tab::new().label(format!("All ({total_books})")))
-            .child(Tab::new().label(format!("Reading ({reading_count})")))
-            .child(Tab::new().label(format!("Favorites ({fav_count})")))
-            .child(Tab::new().label(format!("Finished ({finished_count})")))
-            .child(Tab::new().label(format!("Want ({want_count})")));
-
-        let view_mode_tabs = TabBar::new("lib-view-mode")
-            .segmented()
-            .small()
-            .selected_index(if is_list_view { 1 } else { 0 })
-            .on_click(cx.listener(|v, &idx, _, cx| {
-                v.state.library_view_mode = if idx == 1 {
-                    "list".into()
-                } else {
-                    "grid".into()
-                };
-                v.save_state();
-                cx.notify();
-            }))
-            .child(
-                Tab::new()
-                    .icon(IconName::LayoutDashboard)
-                    .aria_label("Grid view"),
-            )
-            .child(Tab::new().icon(IconName::Menu).aria_label("List view"));
-
-        let toolbar = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .flex_wrap()
-            .child(shelf_tabs)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Input::new(&self.library_search_input).small().w(px(220.0)))
-                    .child(
-                        Button::new("sortlib")
-                            .small()
-                            .ghost()
-                            .icon(IconName::SortAscending)
-                            .label(sort_label)
-                            .tooltip("Cycle sort order")
-                            .on_click(on_sort),
-                    )
-                    .child(view_mode_tabs),
-            );
-
-        let mut scroll_body = v_flex().w_full().gap_4().pb_6();
-        scroll_body = scroll_body.child(toolbar);
-
-        let q = self.library_search_input.read(cx).value().to_lowercase();
-        let mut recent = self.state.recent.clone();
-        match self.library_sort {
-            1 => recent.sort_by_key(|a| a.title.to_lowercase()),
-            2 => recent.sort_by_key(|a| a.path.to_lowercase()),
-            _ => {}
-        }
-
-        let mut in_progress: Vec<&RecentBook> = recent
-            .iter()
-            .filter(|r| r.total > 0 && r.section > 0 && r.section + 1 < r.total)
-            .collect();
-        in_progress.sort_by_key(|r| std::cmp::Reverse(r.opened.clone()));
-        if !in_progress.is_empty() && q.is_empty() && self.library_shelf_filter == 0 {
-            scroll_body = scroll_body.child(section_heading("Continue reading"));
-            let mut row = h_flex().gap_3().flex_wrap();
-            for (i, r) in in_progress.iter().take(4).enumerate() {
-                let id = format!("cont{i}");
-                let on_open_book = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, window, cx| {
-                        view.open_file(PathBuf::from(p.clone()), window, cx);
-                    })
-                };
-                let on_fav = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.toggle_favorite(p.clone(), cx))
-                };
-                let on_open_card = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, window, cx| {
-                        view.open_file(PathBuf::from(p.clone()), window, cx);
-                    })
-                };
-                row = row.child(wide_tile(
-                    BookTileMeta {
-                        id: id.clone(),
-                        cover: cover_for(&self.covers, r),
-                        title: book_title(r),
-                        subtitle: book_subtitle(r),
-                        format: r.format.clone(),
-                        pct: book_pct(r),
-                    },
-                    palette,
-                    on_open_card,
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            Button::new(format!("{id}-open"))
-                                .small()
-                                .outline()
-                                .icon(IconName::BookOpen)
-                                .label("Resume")
-                                .on_click(on_open_book),
-                        )
-                        .child(
-                            Button::new(format!("{id}-fav"))
-                                .xsmall()
-                                .ghost()
-                                .icon(if r.favorite {
-                                    IconName::StarFill
-                                } else {
-                                    IconName::Star
-                                })
-                                .tooltip("Toggle favorite")
-                                .on_click(on_fav),
-                        )
-                        .into_any_element(),
-                ));
-            }
-            scroll_body = scroll_body.child(row);
-        }
-
-        if !recent.is_empty() {
-            let shelf_title = match self.library_shelf_filter {
-                1 => "Reading",
-                2 => "Favorites",
-                3 => "Finished",
-                4 => "Want to read",
-                _ => "Library",
-            };
-            scroll_body = scroll_body.child(section_heading(shelf_title));
-        }
-
-        let mut shown = 0usize;
-        if is_list_view {
-            // ---- List View Layout -----------------------------------------------
-            let mut list_col = v_flex().gap_2().w_full();
-            for (i, r) in recent.iter().enumerate() {
-                if self.library_favorites_only && !r.favorite {
-                    continue;
-                }
-                match self.library_shelf_filter {
-                    1 if r.status == "finished" || r.status == "want" => continue,
-                    2 if !r.favorite => continue,
-                    3 if r.status != "finished" && !(r.total > 0 && r.section + 1 >= r.total) => {
-                        continue;
-                    }
-                    4 if r.status != "want" => continue,
-                    _ => {}
-                }
-                if !q.is_empty()
-                    && !r.title.to_lowercase().contains(&q)
-                    && !r.author.to_lowercase().contains(&q)
-                    && !r.path.to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                shown += 1;
-                let id = format!("list-bk{i}");
-                let pct = book_pct(r);
-                let on_open_book = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, window, cx| {
-                        view.open_file(PathBuf::from(p.clone()), window, cx);
-                    })
-                };
-                let on_remove = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.remove_recent(p.clone(), cx))
-                };
-                let on_fav = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.toggle_favorite(p.clone(), cx))
-                };
-                let on_status = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.cycle_book_status(p.clone(), cx))
-                };
-                let status_badge = match r.status.as_str() {
-                    "finished" => "Done",
-                    "want" => "Want",
-                    _ => "Reading",
-                };
-
-                let on_open_row = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, window, cx| {
-                        view.open_file(PathBuf::from(p.clone()), window, cx);
-                    })
-                };
-                let fmt_label = if r.format.is_empty() {
-                    "EBOOK".to_string()
-                } else {
-                    r.format.to_uppercase()
-                };
-                list_col = list_col.child(
-                    h_flex()
-                        .w_full()
-                        .p_2p5()
-                        .gap_3()
-                        .rounded_lg()
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .hover(|s| s.border_color(palette.muted))
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .id(format!("{id}-row"))
-                                .flex_1()
-                                .min_w_0()
-                                .gap_3()
-                                .items_center()
-                                .on_click(on_open_row)
-                                .child(cover_art(
-                                    format!("{id}-c"),
-                                    cover_for(&self.covers, r),
-                                    &book_title(r),
-                                    &r.format,
-                                    palette,
-                                    40.0,
-                                    56.0,
-                                ))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(truncate(&book_title(r), 64)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.muted)
-                                                .child(book_subtitle(r)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(palette.muted)
-                                                .child(format!(
-                                                    "{} min read · {} sections",
-                                                    r.reading_time_secs / 60,
-                                                    r.total
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(Tag::secondary().xsmall().child(fmt_label))
-                        .child(
-                            h_flex()
-                                .w(px(128.0))
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Progress::new(format!("{id}-p")).value(pct)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(32.0))
-                                        .text_size(px(11.0))
-                                        .text_color(palette.muted)
-                                        .text_align(TextAlign::Right)
-                                        .child(format!("{pct:.0}%")),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new(format!("{id}-open"))
-                                        .small()
-                                        .outline()
-                                        .label("Read")
-                                        .on_click(on_open_book),
-                                )
-                                .child(
-                                    Button::new(format!("{id}-st"))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(status_badge)
-                                        .tooltip("Cycle reading status")
-                                        .on_click(on_status),
-                                )
-                                .child(
-                                    Button::new(format!("{id}-fav"))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(if r.favorite {
-                                            IconName::StarFill
-                                        } else {
-                                            IconName::Star
-                                        })
-                                        .tooltip("Toggle favorite")
-                                        .on_click(on_fav),
-                                )
-                                .child(
-                                    Button::new(format!("{id}-rm"))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .tooltip("Remove from library")
-                                        .on_click(on_remove),
-                                ),
-                        ),
-                );
-            }
-            if shown > 0 {
-                scroll_body = scroll_body.child(list_col);
-            }
-        } else {
-            // ---- Grid View Layout -----------------------------------------------
-            let mut grid = h_flex().gap_3().flex_wrap();
-            for (i, r) in recent.iter().enumerate() {
-                if self.library_favorites_only && !r.favorite {
-                    continue;
-                }
-                match self.library_shelf_filter {
-                    1 if r.status == "finished" || r.status == "want" => continue,
-                    2 if !r.favorite => continue,
-                    3 if r.status != "finished" && !(r.total > 0 && r.section + 1 >= r.total) => {
-                        continue;
-                    }
-                    4 if r.status != "want" => continue,
-                    _ => {}
-                }
-                if !q.is_empty()
-                    && !r.title.to_lowercase().contains(&q)
-                    && !r.author.to_lowercase().contains(&q)
-                    && !r.path.to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                shown += 1;
-                let id = format!("bk{i}");
-                let pct = book_pct(r);
-                let on_open_book = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, window, cx| {
-                        view.open_file(PathBuf::from(p.clone()), window, cx);
-                    })
-                };
-                let on_remove = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.remove_recent(p.clone(), cx))
-                };
-                let on_fav = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.toggle_favorite(p.clone(), cx))
-                };
-                let on_status = {
-                    let p = r.path.clone();
-                    cx.listener(move |view, _ev, _w, cx| view.cycle_book_status(p.clone(), cx))
-                };
-                let is_missing = !std::path::Path::new(&r.path).exists();
-                let status_badge = if is_missing {
-                    "Missing"
-                } else {
-                    match r.status.as_str() {
-                        "finished" => "Done",
-                        "want" => "Want",
-                        _ => "Reading",
-                    }
-                };
-                let mut left_footer = h_flex().gap_1().items_center().child(
-                    Button::new(format!("{id}-st"))
-                        .xsmall()
-                        .ghost()
-                        .label(status_badge)
-                        .tooltip(if is_missing {
-                            "File not found on disk"
-                        } else {
-                            "Cycle reading status"
-                        })
-                        .on_click(on_status),
-                );
-                if is_missing {
-                    let old_p = r.path.clone();
-                    left_footer = left_footer.child(
-                        Button::new(format!("{id}-loc"))
-                            .xsmall()
-                            .ghost()
-                            .label("Locate\u{2026}")
-                            .tooltip("Relink moved ebook file")
-                            .on_click(cx.listener(move |view, _ev, window, cx| {
-                                if let Some(new_path) = pick_ebook_file() {
-                                    let new_str = new_path.to_string_lossy().to_string();
-                                    if relink_recent_book(&mut view.state, &old_p, new_str) {
-                                        view.save_state();
-                                        notify_simple(
-                                            window,
-                                            cx,
-                                            "Book Relinked",
-                                            format!("{}", new_path.display()),
-                                        );
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    );
-                }
-                grid = grid.child(grid_tile(
-                    BookTileMeta {
-                        id: id.clone(),
-                        cover: cover_for(&self.covers, r),
-                        title: book_title(r),
-                        subtitle: book_subtitle(r),
-                        format: r.format.clone(),
-                        pct,
-                    },
-                    palette,
-                    on_open_book,
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(left_footer)
-                        .child(
-                            h_flex()
-                                .gap_0p5()
-                                .items_center()
-                                .child(
-                                    Button::new(format!("{id}-fav"))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(if r.favorite {
-                                            IconName::StarFill
-                                        } else {
-                                            IconName::Star
-                                        })
-                                        .tooltip("Toggle favorite")
-                                        .on_click(on_fav),
-                                )
-                                .child(
-                                    Button::new(format!("{id}-rm"))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .tooltip("Remove from library")
-                                        .on_click(on_remove),
-                                ),
-                        )
-                        .into_any_element(),
-                ));
-            }
-            if shown > 0 {
-                scroll_body = scroll_body.child(grid);
-            }
-        }
-
-        if shown == 0 {
-            if self.state.recent.is_empty() {
-                let on_open_empty = cx.listener(|view, _ev, window, cx| {
-                    if let Some(path) = pick_ebook_file() {
-                        view.open_file(path, window, cx);
-                    }
-                });
-                let on_scan_empty = cx.listener(|view, _ev, window, cx| {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        view.scan_folder(folder, window, cx);
-                    }
-                });
-                scroll_body = scroll_body.child(
-                    v_flex()
-                        .w_full()
-                        .p_8()
-                        .gap_3()
-                        .items_center()
-                        .rounded_lg()
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .p_3()
-                                .rounded_full()
-                                .bg(palette.bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .child(
-                                    Icon::new(IconName::BookOpen)
-                                        .large()
-                                        .text_color(palette.muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Your library is empty"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .text_align(TextAlign::Center)
-                                .child("Open an eBook, scan a folder, or drag and drop files anywhere in this window."),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .text_align(TextAlign::Center)
-                                .child("Supports EPUB, KEPUB, PDF, MOBI, AZW3, KFX, FB2, DOCX, CBZ, Markdown, and 20+ more"),
-                        )
-                        .child(
-                            h_flex()
-                                .pt_1()
-                                .gap_2()
-                                .child(
-                                    Button::new("empty-open")
-                                        .primary()
-                                        .icon(IconName::BookOpen)
-                                        .label("Open file\u{2026}")
-                                        .on_click(on_open_empty),
-                                )
-                                .child(
-                                    Button::new("empty-scan")
-                                        .outline()
-                                        .icon(IconName::FolderOpen)
-                                        .label("Scan folder\u{2026}")
-                                        .on_click(on_scan_empty),
-                                ),
-                        ),
-                );
-            } else {
-                scroll_body = scroll_body.child(empty_state(
-                    IconName::Inbox,
-                    "No matching books",
-                    "Try a different shelf or clear your search filter.",
-                    palette,
-                ));
-            }
-        }
-
-        // Collapsible OPDS Online Catalogs
-        let mut opds_card = v_flex()
-            .w_full()
-            .rounded_lg()
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .p_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::Globe).small().text_color(palette.muted))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("OPDS Online Catalogs"),
-                            ),
-                    )
-                    .child(
-                        Button::new("opds-toggle")
-                            .xsmall()
-                            .ghost()
-                            .icon(if self.opds_expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .label(if self.opds_expanded { "Hide" } else { "Show" })
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.opds_expanded = !v.opds_expanded;
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        if self.opds_expanded {
-            let on_fetch = cx.listener(|view, _ev, _w, cx| {
-                let url = view.opds_url_input.read(cx).value().to_string();
-                if url.trim().is_empty() {
-                    return;
-                }
-                view.opds_status = "Fetching OPDS catalog...".into();
-                cx.notify();
-                let bg = cx.background_executor().clone();
-                cx.spawn(async move |view, cx| {
-                    let res = bg.spawn(async move { fetch_opds_feed(&url) }).await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.opds_status = res.0;
-                        view.opds_entries = res.1;
-                        cx.notify();
-                    });
-                })
-                .detach();
-            });
-            opds_card = opds_card.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Input::new(&self.opds_url_input).small().flex_1())
-                    .child(
-                        Button::new("fetchopds")
-                            .small()
-                            .outline()
-                            .label("Fetch")
-                            .on_click(on_fetch),
-                    ),
-            );
-            if !self.opds_status.is_empty() {
-                opds_card = opds_card.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(self.opds_status.clone()),
-                );
-            }
-            for (title, href) in self.opds_entries.clone() {
-                let href2 = href.clone();
-                let title_name = title.clone();
-                let on_open_entry = cx.listener(move |view, _ev, window, cx| {
-                    if href2.is_empty() {
-                        return;
-                    }
-                    let href = href2.clone();
-                    let title = title_name.clone();
-                    view.opds_status = format!("Downloading '{}'...", title);
-                    cx.notify();
-                    let clean_title = title
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                        .collect::<String>();
-                    let bg = cx.background_executor().clone();
-                    cx.spawn_in(window, async move |view, cx| {
-                        let dl_res = bg
-                            .spawn(async move {
-                                let bytes = download_opds_book(&href)?;
-                                let hash = simple_hash(&href);
-                                let tmp =
-                                    std::env::temp_dir().join(format!("{clean_title}_{hash}.epub"));
-                                std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-                                Ok::<PathBuf, String>(tmp)
-                            })
-                            .await;
-                        match dl_res {
-                            Ok(tmp) => {
-                                let _ = view.update_in(cx, |view, window, cx| {
-                                    view.opds_status = format!("Opened '{}'", title);
-                                    view.open_file(tmp, window, cx);
-                                    cx.notify();
-                                });
-                            }
-                            Err(e) => {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.opds_status = format!("Download failed: {e}");
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    })
-                    .detach();
-                });
-                opds_card = opds_card.child(
-                    Button::new(format!("opds{}", title))
-                        .small()
-                        .ghost()
-                        .icon(IconName::BookOpen)
-                        .label(title)
-                        .on_click(on_open_entry),
-                );
-            }
-        }
-        scroll_body = scroll_body.child(opds_card);
-
-        let mut root = v_flex()
-            .relative()
-            .size_full()
-            .bg(palette.bg)
-            .text_color(palette.fg)
-            .p_4()
-            .gap_4()
-            .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
-                view.handle_dropped_paths(paths, window, cx);
-            }))
-            .child(header)
-            .child(
-                div()
-                    .id("library-scroll")
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .child(scroll_body),
-            );
-
-        if let Some(ov) = self.render_modal_overlay(palette, cx) {
-            root = root.child(ov);
-        }
-
-        if let Some(busy) = &self.busy_message {
-            root = root.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .absolute()
-                    .bottom(px(20.0))
-                    .right(px(20.0))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_md()
-                    .text_xs()
-                    .text_color(palette.fg)
-                    .child(Spinner::new().small())
-                    .child(busy.clone()),
-            );
-        }
-
-        root.into_any_element()
-    }
-
-    fn remove_recent(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn remove_recent(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.recent.retain(|r| r.path != path);
         self.save_state();
         cx.notify();
     }
 
-    fn toggle_favorite(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_favorite(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(r) = self.state.recent.iter_mut().find(|r| r.path == path) {
             r.favorite = !r.favorite;
         }
@@ -2395,29 +1606,67 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn show_modal(&mut self, title: &str, body: String, cx: &mut Context<Self>) {
-        self.modal = Some(Modal {
-            title: title.into(),
-            body,
-            image: None,
-        });
+    fn show_modal(
+        &mut self,
+        title: &str,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.panel = Panel::None;
+        crate::dialogs::open_text_dialog(title, body, window, cx);
         cx.notify();
     }
 
-    fn close_modal(&mut self, cx: &mut Context<Self>) {
-        self.modal = None;
-        cx.notify();
+    fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = Panel::None;
+        let view = cx.entity().clone();
+        crate::dialogs::open_export_dialog(
+            view,
+            |v, lbl, ext, window, cx| v.export_book_as(lbl, ext, window, cx),
+            |v, window, cx| v.export_book_dialog(window, cx),
+            window,
+            cx,
+        );
     }
 
-    fn handle_link_click(&mut self, url: &str, cx: &mut Context<Self>) {
+    fn open_passphrase_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().clone();
+        crate::dialogs::open_passphrase_dialog(
+            view,
+            self.passphrase_input.clone(),
+            self.passphrase_error.clone(),
+            |v, window, cx| v.submit_passphrase(window, cx),
+            |v, cx| v.cancel_passphrase(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn open_xray_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(book) = &self.book {
+            let xray = book.build_xray(40);
+            let palette = self.theme_palette();
+            let view = cx.entity().clone();
+            crate::dialogs::open_xray_dialog(
+                view,
+                xray,
+                palette,
+                |v, sec, cx| v.jump(sec, cx),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn handle_link_click(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(src) = url.strip_prefix("img:") {
-            self.modal = Some(Modal {
-                title: "Image".into(),
-                body: String::new(),
-                image: Some(src.to_string()),
-            });
-            cx.notify();
+            crate::dialogs::open_image_dialog(
+                src.to_string(),
+                std::sync::Arc::clone(&self.image_cache),
+                window,
+                cx,
+            );
             return;
         }
         let (path_part, frag) = match url.split_once('#') {
@@ -2467,7 +1716,6 @@ impl ReaderView {
             return;
         }
         if let Some(path) = self.passphrase_pending.clone() {
-            self.passphrase_modal = false;
             self.open_file_inner(path, Some(pp), window, cx);
             cx.notify();
         }
@@ -2476,7 +1724,6 @@ impl ReaderView {
     fn cancel_passphrase(&mut self, cx: &mut Context<Self>) {
         self.passphrase_pending = None;
         self.passphrase_error.clear();
-        self.passphrase_modal = false;
         cx.notify();
     }
 
@@ -2632,9 +1879,23 @@ impl ReaderView {
         self.sync_state();
         cx.notify();
     }
-    fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
+    pub(crate) fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
         self.theme = theme.to_string();
         self.dark = is_dark_theme(&self.theme);
+        let palette = self.theme_palette();
+        let want_dark = is_palette_dark(&self.theme, &palette);
+        if self.synced_dark_mode != Some(want_dark) {
+            self.synced_dark_mode = Some(want_dark);
+            Theme::change(
+                if want_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                None,
+                cx,
+            );
+        }
         self.sync_state();
         self.load_current(cx);
         cx.notify();
@@ -2657,6 +1918,256 @@ impl ReaderView {
         self.rtl_mode = !self.rtl_mode;
         cx.notify();
     }
+
+    fn export_sync_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_state();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("eparna-sync.json")
+            .add_filter("JSON", &["json"])
+            .save_file()
+        {
+            let sync = build_sync_state(&self.state);
+            match serde_json::to_string_pretty(&sync)
+                .map_err(|e| e.to_string())
+                .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
+            {
+                Ok(()) => notify_simple(window, cx, "Sync exported", format!("{}", path.display())),
+                Err(e) => notify_simple(window, cx, "Sync export failed", e),
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_sync_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    serde_json::from_str::<ebook_rs::SyncState>(&s).map_err(|e| e.to_string())
+                }) {
+                Ok(remote) => {
+                    let count = merge_sync_state(&mut self.state, &remote);
+                    self.save_state();
+                    notify_simple(
+                        window,
+                        cx,
+                        "Sync merged",
+                        format!("Updated {count} book(s)"),
+                    );
+                }
+                Err(e) => notify_simple(window, cx, "Sync import failed", e),
+            }
+        }
+        cx.notify();
+    }
+
+    fn export_koreader_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_state();
+        let Some(cur_path) = self
+            .book_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+        else {
+            notify_simple(
+                window,
+                cx,
+                "KOReader export",
+                "Open a book first".to_string(),
+            );
+            return;
+        };
+        if let Some(kr) = export_koreader_progress(&self.state, &cur_path, "eParna")
+            && let Some(path) = rfd::FileDialog::new()
+                .set_file_name("koreader-progress.json")
+                .add_filter("JSON", &["json"])
+                .save_file()
+        {
+            match serde_json::to_string_pretty(&kr)
+                .map_err(|e| e.to_string())
+                .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
+            {
+                Ok(()) => notify_simple(
+                    window,
+                    cx,
+                    "KOReader progress exported",
+                    format!("{}", path.display()),
+                ),
+                Err(e) => notify_simple(window, cx, "KOReader export failed", e),
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_koreader_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    serde_json::from_str::<ebook_rs::KoreaderProgress>(&s)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(kr) => {
+                    let updated = import_koreader_progress(&mut self.state, &kr);
+                    self.save_state();
+                    notify_simple(
+                        window,
+                        cx,
+                        "KOReader progress imported",
+                        if updated {
+                            "Reading position updated".into()
+                        } else {
+                            "No matching book in library".into()
+                        },
+                    );
+                }
+                Err(e) => notify_simple(window, cx, "KOReader import failed", e),
+            }
+        }
+        cx.notify();
+    }
+
+    fn command_palette_entries(&self, cp_q: &str) -> Vec<(String, String, CpEntry)> {
+        let mut out = Vec::new();
+        if let Some(book) = &self.book {
+            let total = book.sections().len();
+            if total > 0 {
+                if cp_q.ends_with('%') {
+                    if let Ok(pct) = cp_q.trim_end_matches('%').trim().parse::<f32>() {
+                        let idx = ((pct / 100.0) * (total as f32)).round() as usize;
+                        out.push((
+                            "cp-jump-pct".into(),
+                            format!("Go to {pct:.0}% (section {})", idx.min(total - 1) + 1),
+                            CpEntry::Jump(idx.min(total - 1)),
+                        ));
+                    }
+                } else if let Ok(n) = cp_q.parse::<usize>()
+                    && n >= 1
+                    && n <= total
+                {
+                    out.push((
+                        "cp-jump-sec".into(),
+                        format!("Go to section {n} of {total}"),
+                        CpEntry::Jump(n - 1),
+                    ));
+                }
+            }
+        }
+        for (i, lm) in self.landmarks.iter().enumerate() {
+            if out.len() >= 14 {
+                break;
+            }
+            if cp_q.is_empty() || lm.label.to_ascii_lowercase().contains(cp_q) {
+                out.push((
+                    format!("cp-lm-{i}"),
+                    format!("Landmark: {}", truncate(&lm.label, 48)),
+                    CpEntry::Jump(lm.section_index),
+                ));
+            }
+        }
+        for (i, item) in self.toc_items.iter().enumerate() {
+            if out.len() >= 14 {
+                break;
+            }
+            if cp_q.is_empty() || item.label.to_ascii_lowercase().contains(cp_q) {
+                out.push((
+                    format!("cp-toc-{i}"),
+                    format!("Chapter: {}", truncate(&item.label, 48)),
+                    CpEntry::TocJump(i, item.section_index),
+                ));
+            }
+        }
+        for t in [
+            "Light",
+            "Sepia",
+            "Dark",
+            "OLED Black",
+            "Nord",
+            "Solarized",
+            "Solarized Dark",
+            "E-Ink",
+        ] {
+            if out.len() >= 14 {
+                break;
+            }
+            if cp_q.is_empty() || format!("theme {t}").to_ascii_lowercase().contains(cp_q) {
+                out.push((
+                    format!("cp-th-{t}"),
+                    format!("Theme: {t}"),
+                    CpEntry::Theme(t.to_string()),
+                ));
+            }
+        }
+        let actions: &[(&str, &str)] = &[
+            ("zen", "Action: Toggle Zen mode"),
+            ("twopage", "Action: Toggle two-page spread"),
+            ("tts", "Action: Toggle read aloud"),
+            ("info", "Action: Book info & analytics"),
+            ("citations", "Action: Academic citations"),
+            ("validate", "Action: Validate EPUB"),
+            ("optimize", "Action: Optimize EPUB 3"),
+            ("export", "Action: Export book\u{2026}"),
+            ("library", "Action: Back to library"),
+        ];
+        for &(act_id, act_label) in actions {
+            if out.len() >= 14 {
+                break;
+            }
+            if cp_q.is_empty() || act_label.to_ascii_lowercase().contains(cp_q) {
+                out.push((
+                    format!("cp-act-{act_id}"),
+                    act_label.to_string(),
+                    CpEntry::Action(act_id),
+                ));
+            }
+        }
+        out
+    }
+
+    fn execute_cp_entry(&mut self, entry: CpEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
+        match entry {
+            CpEntry::Jump(idx) => self.jump(idx, cx),
+            CpEntry::TocJump(toc_idx, idx) => {
+                self.active_toc_index = Some(toc_idx);
+                self.jump(idx, cx);
+            }
+            CpEntry::Theme(name) => self.set_theme(&name, cx),
+            CpEntry::Action(act_id) => match act_id {
+                "zen" => self.toggle_zen_mode(cx),
+                "twopage" => self.toggle_two_page(cx),
+                "tts" => self.toggle_tts(window, cx),
+                "info" => {
+                    if let Some(body) = self.book_info_body() {
+                        self.show_modal("Book info", body, window, cx);
+                    }
+                }
+                "citations" => {
+                    if let Some(body) = self.citations_body() {
+                        self.show_modal("Citations (BibTeX, APA, MLA, Chicago)", body, window, cx);
+                    }
+                }
+                "validate" => {
+                    if let Some(body) = self.validation_body() {
+                        self.show_modal("Validation", body, window, cx);
+                    }
+                }
+                "optimize" => self.optimize_epub(window, cx),
+                "export" => self.open_export_dialog(window, cx),
+                "library" => {
+                    window.set_window_title("eParna");
+                    self.go_library(cx);
+                }
+                _ => {}
+            },
+        }
+    }
     fn cycle_highlight_color(&mut self, cx: &mut Context<Self>) {
         self.highlight_color = match self.highlight_color.as_str() {
             "yellow" => "green".into(),
@@ -2667,7 +2178,7 @@ impl ReaderView {
         };
         cx.notify();
     }
-    fn cycle_book_status(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_book_status(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(r) = self.state.recent.iter_mut().find(|r| r.path == path) {
             r.status = match r.status.as_str() {
                 "reading" => "finished".into(),
@@ -2679,7 +2190,7 @@ impl ReaderView {
             cx.notify();
         }
     }
-    fn show_about_modal(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_about_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let about = format!(
             "eParna v{}\n{}\n\n\
             Built in pure Rust with ebook-rs & gpui-kit (gpui-fast).\n\
@@ -2692,17 +2203,17 @@ impl ReaderView {
             env!("CARGO_PKG_AUTHORS"),
             env!("CARGO_PKG_REPOSITORY"),
         );
-        self.show_modal("About eParna", about, cx);
+        self.show_modal("About eParna", about, window, cx);
     }
 
-    fn show_shortcuts_modal(&mut self, cx: &mut Context<Self>) {
+    fn show_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let help = "\
 Keyboard Shortcuts:
 
 Navigation:
-  → / PgDown / Space   Next section (or Previous in Manga RTL)
-  ← / PgUp / Shift+Spc Previous section (or Next in Manga RTL)
-  Alt + ← / Backspace  Jump back to previous location
+  â†’ / PgDown / Space   Next section (or Previous in Manga RTL)
+  â† / PgUp / Shift+Spc Previous section (or Next in Manga RTL)
+  Alt + â† / Backspace  Jump back to previous location
   Home                 Jump to beginning of book
   End                  Jump to end of book
   Ctrl + O             Open book file
@@ -2730,7 +2241,7 @@ Sidebars & Panels:
   Ctrl + C             Copy selected text
   ? / F1               This Keyboard Shortcuts cheatsheet";
 
-        self.show_modal("Keyboard Shortcuts", help.into(), cx);
+        self.show_modal("Keyboard shortcuts", help.into(), window, cx);
     }
     fn toggle_two_page(&mut self, cx: &mut Context<Self>) {
         self.two_page = !self.two_page;
@@ -2739,9 +2250,16 @@ Sidebars & Panels:
                 && let Some(book) = &self.book
                 && let Ok(sec2) = book.get_section(self.current + 1)
             {
-                let inlined2 = inline_svg_images(&sec2.processed_html, book, &sec2.full_path);
-                self.cached_dom2 =
-                    Some((self.current + 1, ebook_rs::EbookDomTree::parse(&inlined2)));
+                self.cached_dom2 = Some((
+                    self.current + 1,
+                    prepare_section_dom(
+                        &sec2.processed_html,
+                        book,
+                        &sec2.full_path,
+                        sanitize_theme_for(&self.theme),
+                        self.bionic_reading,
+                    ),
+                ));
             }
         } else {
             self.cached_dom2 = None;
@@ -2793,16 +2311,19 @@ Sidebars & Panels:
         let Some(path) = chosen else {
             return;
         };
-        self.export_modal = false;
         let book_clone = std::sync::Arc::clone(book);
         let label_s = label.to_string();
-        self.busy_message = Some(format!("Exporting {label_s}…"));
+        self.busy_message = Some(format!("Exporting {label_s}â€¦"));
         cx.notify();
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
             let res = bg
                 .spawn(async move {
-                    let bytes = export_book_bytes(&book_clone, &path).map_err(|e| e.to_string())?;
+                    let opts = default_export_options();
+                    let pipeline = default_export_pipeline();
+                    let bytes =
+                        export_book_bytes_with_pipeline(&book_clone, &path, &opts, &pipeline)
+                            .map_err(|e| e.to_string())?;
                     let n = bytes.len();
                     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
                     Ok::<_, String>((path, n))
@@ -2863,13 +2384,17 @@ Sidebars & Panels:
             return;
         };
         let book_clone = std::sync::Arc::clone(book);
-        self.busy_message = Some("Exporting book…".into());
+        self.busy_message = Some("Exporting bookâ€¦".into());
         cx.notify();
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
             let res = bg
                 .spawn(async move {
-                    let bytes = export_book_bytes(&book_clone, &path).map_err(|e| e.to_string())?;
+                    let opts = default_export_options();
+                    let pipeline = default_export_pipeline();
+                    let bytes =
+                        export_book_bytes_with_pipeline(&book_clone, &path, &opts, &pipeline)
+                            .map_err(|e| e.to_string())?;
                     let n = bytes.len();
                     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
                     Ok::<_, String>((path, n))
@@ -2905,7 +2430,7 @@ Sidebars & Panels:
             return;
         };
         let book_clone = std::sync::Arc::clone(book);
-        self.busy_message = Some("Optimizing EPUB 3…".into());
+        self.busy_message = Some("Optimizing EPUB 3â€¦".into());
         cx.notify();
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -2926,7 +2451,7 @@ Sidebars & Panels:
                         cx,
                         "Saved Optimized EPUB",
                         format!(
-                            "{} ({n} bytes · saved {} B, {} deduped assets, {} purged CSS rules)",
+                            "{} ({n} bytes Â· saved {} B, {} deduped assets, {} purged CSS rules)",
                             path.display(),
                             report.saved_bytes,
                             report.deduplicated_assets_count,
@@ -3098,147 +2623,12 @@ Sidebars & Panels:
             }
         }
     }
-    fn render_modal_overlay(
-        &self,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let m = self.modal.as_ref()?;
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000088))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|v, _, _, cx| v.close_modal(cx)),
-                )
-                .child(
-                    v_flex()
-                        .w(px(720.0))
-                        .max_h(px(560.0))
-                        .gap_3()
-                        .rounded_lg()
-                        .bg(palette.bg)
-                        .text_color(palette.fg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .p_4()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(m.title.clone()),
-                                )
-                                .child(
-                                    Button::new("modal-x")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .tooltip("Close (Esc)")
-                                        .on_click(cx.listener(|v, _, _, cx| v.close_modal(cx))),
-                                ),
-                        )
-                        .child(if let Some(src) = &m.image {
-                            if let Some(im) =
-                                crate::renderer::decode_data_uri_image(src, &self.image_cache)
-                            {
-                                div()
-                                    .flex_1()
-                                    .max_h(px(440.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .overflow_hidden()
-                                    .child(
-                                        img(ImageSource::Image(im))
-                                            .max_w(px(660.0))
-                                            .max_h(px(420.0))
-                                            .object_fit(ObjectFit::ScaleDown),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .flex_1()
-                                    .max_h(px(440.0))
-                                    .child(
-                                        TextView::html(
-                                            "modal-image",
-                                            format!("<img src='{}' style='max-width:100%' />", src),
-                                        )
-                                        .scrollable(true),
-                                    )
-                                    .into_any_element()
-                            }
-                        } else {
-                            div()
-                                .id("modal-body-scroll")
-                                .flex_1()
-                                .max_h(px(440.0))
-                                .overflow_y_scrollbar()
-                                .p_3()
-                                .rounded_md()
-                                .bg(palette.surface)
-                                .border_1()
-                                .border_color(palette.border)
-                                .text_size(px(12.5))
-                                .line_height(px(19.0))
-                                .font_family(crate::renderer::resolve_font_family("monospace"))
-                                .text_color(palette.fg)
-                                .child(gpui_kit::base::SelectableText::new(
-                                    "modal-body-text",
-                                    m.body.clone(),
-                                ))
-                                .into_any_element()
-                        })
-                        .child(
-                            h_flex().justify_end().child(
-                                Button::new("modal-close")
-                                    .primary()
-                                    .label("Close")
-                                    .on_click(cx.listener(|v, _, _, cx| v.close_modal(cx))),
-                            ),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
 }
 
 impl Render for ReaderView {
     #[allow(refining_impl_trait)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let bg_in = self.custom_bg_input.read(cx).value().to_string();
-        if bg_in != self.custom_bg {
-            self.custom_bg = bg_in;
-        }
-        let fg_in = self.custom_fg_input.read(cx).value().to_string();
-        if fg_in != self.custom_fg {
-            self.custom_fg = fg_in;
-        }
         let palette = self.theme_palette();
-        let want_dark = is_palette_dark(&self.theme, &palette);
-        if self.synced_dark_mode != Some(want_dark) {
-            self.synced_dark_mode = Some(want_dark);
-            Theme::change(
-                if want_dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-                Some(window),
-                cx,
-            );
-        }
         let (bg, fg) = (palette.bg, palette.fg);
         if self.show_library {
             return self.render_library(window, cx, palette);
@@ -3299,7 +2689,7 @@ impl Render for ReaderView {
                     let ch_mins = (bp.chapter_time_left_minutes * (1.0 - scroll_frac))
                         .ceil()
                         .max(1.0) as usize;
-                    status_time_parts.push(format!("{rem_words} words · ~{ch_mins}m left in ch."));
+                    status_time_parts.push(format!("{rem_words} words Â· ~{ch_mins}m left in ch."));
                 }
                 let book_mins = (bp.book_time_left_minutes
                     - bp.chapter_time_left_minutes * scroll_frac)
@@ -3320,7 +2710,8 @@ impl Render for ReaderView {
                 if sec_words > 0 {
                     let rem_words = ((1.0 - scroll_frac) * sec_words as f32).round() as usize;
                     let sec_mins = ((rem_words as f32 / wpm).ceil() as usize).max(1);
-                    status_time_parts.push(format!("{rem_words} words · ~{sec_mins}m left in ch."));
+                    status_time_parts
+                        .push(format!("{rem_words} words Â· ~{sec_mins}m left in ch."));
                 }
                 let total_sections = b.sections().len();
                 if total_sections > self.current + 1 && sec_words > 0 {
@@ -3345,8 +2736,8 @@ impl Render for ReaderView {
         } else {
             status_left_parts.push("No book open".into());
         }
-        let status_left = status_left_parts.join("  ·  ");
-        let status_center = status_time_parts.join("  ·  ");
+        let status_left = status_left_parts.join("  Â·  ");
+        let status_center = status_time_parts.join("  Â·  ");
         let font_size = self.font_size;
         let margin = self.margin;
         let max_width = self.max_width;
@@ -3359,778 +2750,17 @@ impl Render for ReaderView {
         let html = self.cached_constrained_html.clone();
         let progress = live_progress;
 
-        let on_open = cx.listener(|view, _ev, window, cx| {
-            if let Some(path) = pick_ebook_file() {
-                view.open_file(path, window, cx);
-            }
-        });
         let on_prev = cx.listener(|view, _ev, _w, cx| view.prev(cx));
         let on_next = cx.listener(|view, _ev, _w, cx| view.next(cx));
-        let on_search = cx.listener(|view, _ev, _w, cx| view.do_search(cx));
         let on_bm = cx.listener(|view, _ev, window, cx| view.toggle_bookmark(window, cx));
-        let on_add_note = cx.listener(|view, _ev, window, cx| view.add_annotation(window, cx));
         let on_highlight =
             cx.listener(|view, _ev, window, cx| view.highlight_selection(window, cx));
-        let on_copy = cx.listener(|view, _ev, window, cx| view.copy_selection(window, cx));
         let on_lib = cx.listener(|view, _ev, window, cx| {
             window.set_window_title("eParna");
             view.go_library(cx);
         });
-        let on_fs = cx.listener(|view, _ev, window, cx| view.toggle_fullscreen(window, cx));
 
-        let sidebar = match self.sidebar_mode {
-            SidebarMode::Contents => {
-                let on_toc_search = cx.listener(|view, _, _, cx| {
-                    let q = view.toc_search_input.read(cx).value().to_string();
-                    if q.trim().is_empty() {
-                        view.toc_matches.clear();
-                    } else if let Some(book) = &view.book {
-                        view.toc_matches = book
-                            .search_toc(&q)
-                            .into_iter()
-                            .filter_map(|m| {
-                                let idx = href_to_index(book, &m.full_path)
-                                    .or_else(|| href_to_index(book, &m.href))?;
-                                Some((m.label, m.breadcrumb, idx))
-                            })
-                            .collect();
-                    }
-                    cx.notify();
-                });
-                let mut v = v_flex().gap_2p5().p_2p5();
-                v = v.child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(Input::new(&self.toc_search_input).small().flex_1())
-                        .child(
-                            Button::new("toc-find")
-                                .small()
-                                .outline()
-                                .icon(IconName::Search)
-                                .tooltip("Search table of contents")
-                                .on_click(on_toc_search),
-                        ),
-                );
-                if !self.toc_matches.is_empty() {
-                    v = v.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.muted)
-                            .child("Search matches"),
-                    );
-                    for (i, (label, breadcrumb, idx)) in self.toc_matches.iter().enumerate() {
-                        let idx = *idx;
-                        let mut item = v_flex().gap_0p5().child(
-                            Button::new(format!("tm-{i}"))
-                                .small()
-                                .ghost()
-                                .justify_start()
-                                .label(label.clone())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.current = idx;
-                                    view.load_current(cx);
-                                    cx.notify();
-                                })),
-                        );
-                        if !breadcrumb.is_empty() {
-                            item = item.child(
-                                div()
-                                    .pl_2()
-                                    .text_size(px(10.0))
-                                    .text_color(palette.muted)
-                                    .child(format!("in: {breadcrumb}")),
-                            );
-                        }
-                        v = v.child(item);
-                    }
-                }
-                if let Some(state) = &self.toc_state {
-                    v = v.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.muted)
-                            .child("Quick section"),
-                    );
-                    v = v.child(Select::new(state));
-                }
-                if !self.landmarks.is_empty() {
-                    v = v.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.muted)
-                            .child("Landmarks"),
-                    );
-                    let mut lm_list = v_flex().gap_1();
-                    for (i, lm) in self.landmarks.iter().enumerate() {
-                        let idx = lm.section_index;
-                        let label = truncate(&lm.label, 30);
-                        lm_list = lm_list.child(
-                            Button::new(format!("lm_{i}"))
-                                .small()
-                                .ghost()
-                                .justify_start()
-                                .label(label)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.jump(idx, cx);
-                                })),
-                        );
-                    }
-                    v = v.child(lm_list);
-                }
-                if !self.toc_items.is_empty() {
-                    v = v.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.muted)
-                            .child("Chapters"),
-                    );
-                    let active_toc_i = self
-                        .active_toc_index
-                        .filter(|&ai| {
-                            self.toc_items.get(ai).map(|t| t.section_index) == Some(self.current)
-                        })
-                        .or_else(|| {
-                            self.toc_items
-                                .iter()
-                                .position(|item| item.section_index == self.current)
-                        });
-                    let mut chapter_list = v_flex().gap_0p5();
-                    for (i, item) in self.toc_items.iter().enumerate() {
-                        let idx = item.section_index;
-                        let is_active = active_toc_i == Some(i);
-                        let indent = (item.depth.min(4) as f32) * 14.0;
-                        let max_chars = 32usize.saturating_sub(item.depth.min(4) * 2).max(16);
-                        let display_label = if item.depth > 0 {
-                            format!("· {}", truncate(&item.label, max_chars))
-                        } else {
-                            truncate(&item.label, max_chars)
-                        };
-                        let btn = Button::new(format!("toc_ch_{i}"))
-                            .small()
-                            .justify_start()
-                            .label(display_label);
-                        let btn = if is_active {
-                            btn.outline()
-                        } else {
-                            btn.ghost()
-                        };
-                        chapter_list = chapter_list.child(div().pl(px(indent)).child(
-                            btn.on_click(cx.listener(move |view, _, _, cx| {
-                                view.jump(idx, cx);
-                                view.active_toc_index = Some(i);
-                                cx.notify();
-                            })),
-                        ));
-                    }
-                    v = v.child(chapter_list);
-                } else if self.toc_matches.is_empty() && self.landmarks.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::BookOpen,
-                        "No table of contents",
-                        "Use the quick section selector or arrow keys to navigate.",
-                        palette,
-                    ));
-                }
-                v
-            }
-            SidebarMode::Bookmarks => {
-                let mut v = v_flex().gap_2p5().p_2p5();
-                let is_bm = self.bookmarks.contains(&self.current);
-                v = v.child(
-                    Button::new("bm_toggle_sb")
-                        .small()
-                        .outline()
-                        .icon(if is_bm {
-                            IconName::StarFill
-                        } else {
-                            IconName::Star
-                        })
-                        .label(if is_bm {
-                            "Remove current section"
-                        } else {
-                            "Bookmark current section"
-                        })
-                        .on_click(
-                            cx.listener(|view, _ev, window, cx| view.toggle_bookmark(window, cx)),
-                        ),
-                );
-                if self.bookmarks.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::Star,
-                        "No bookmarks yet",
-                        "Press Ctrl+B or click above to bookmark this section.",
-                        palette,
-                    ));
-                } else {
-                    for &sec in &self.bookmarks {
-                        let sec_idx = sec;
-                        let is_current = sec_idx == self.current;
-                        let label = if let Some(item) = self
-                            .toc_items
-                            .iter()
-                            .find(|item| item.section_index == sec_idx)
-                        {
-                            format!("Sec {}: {}", sec_idx + 1, truncate(item.label.trim(), 22))
-                        } else {
-                            format!("Section {}", sec_idx + 1)
-                        };
-                        let on_del_bm = cx.listener(move |view, _, window, cx| {
-                            if let Some(pos) = view.bookmarks.iter().position(|&i| i == sec_idx) {
-                                view.bookmarks.remove(pos);
-                                if let Some(path) = &view.book_path {
-                                    let key = path.to_string_lossy().to_string();
-                                    view.state.bookmarks.insert(key, view.bookmarks.clone());
-                                    view.save_state();
-                                }
-                                view.refresh_bookmark_state(window, cx);
-                                cx.notify();
-                            }
-                        });
-                        v = v.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child({
-                                    let btn = Button::new(format!("bmlink_{sec_idx}"))
-                                        .small()
-                                        .flex_1()
-                                        .justify_start()
-                                        .label(label);
-                                    let btn = if is_current {
-                                        btn.outline()
-                                    } else {
-                                        btn.ghost()
-                                    };
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        view.jump(sec_idx, cx);
-                                    }))
-                                })
-                                .child(
-                                    Button::new(format!("bmdel_{sec_idx}"))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .tooltip("Remove bookmark")
-                                        .on_click(on_del_bm),
-                                ),
-                        );
-                    }
-                }
-                v
-            }
-            SidebarMode::Annotations => {
-                let mut v = v_flex().gap_2p5().p_2p5();
-                v = v.child(Input::new(&self.annotation_input).small());
-                let on_copy_md =
-                    cx.listener(|view, _ev, window, cx| view.copy_annotations_markdown(window, cx));
-                let on_export_file =
-                    cx.listener(|view, _ev, window, cx| view.export_annotations(window, cx));
-                let on_export_w3c = cx
-                    .listener(|view, _ev, window, cx| view.export_annotations_w3c_json(window, cx));
-                v = v.child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(
-                            Button::new("addnote")
-                                .small()
-                                .outline()
-                                .label("Add note")
-                                .on_click(on_add_note),
-                        )
-                        .child(
-                            Button::new("copymd")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Copy)
-                                .label("MD")
-                                .tooltip("Copy annotations as Markdown")
-                                .on_click(on_copy_md),
-                        )
-                        .child(
-                            Button::new("exportmd")
-                                .xsmall()
-                                .ghost()
-                                .label("Export\u{2026}")
-                                .on_click(on_export_file),
-                        )
-                        .child(
-                            Button::new("exportw3c")
-                                .xsmall()
-                                .ghost()
-                                .label("W3C")
-                                .tooltip("Export W3C Web Annotation JSON-LD")
-                                .on_click(on_export_w3c),
-                        ),
-                );
-                let mut color_row = h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().text_xs().text_color(palette.muted).child("Color:"));
-                for color_name in ["yellow", "green", "blue", "pink", "purple"] {
-                    let c = color_name.to_string();
-                    let selected = self.highlight_color == color_name;
-                    color_row = color_row.child(highlight_dot(
-                        format!("col-{color_name}"),
-                        color_name,
-                        selected,
-                        palette.fg,
-                        cx.listener(move |v, _, _, cx| {
-                            v.highlight_color = c.clone();
-                            cx.notify();
-                        }),
-                    ));
-                }
-                v = v.child(color_row);
-                if self.annotations.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::FileText,
-                        "No notes or highlights",
-                        "Select text in the book to highlight or add a note above.",
-                        palette,
-                    ));
-                } else {
-                    for (i, a) in self.annotations.iter().enumerate() {
-                        let sec = a.section;
-                        let summary = a.summary();
-                        let swatch = highlight_swatch_color(&a.color);
-                        let kind_label = if a.is_highlight() {
-                            "Highlight"
-                        } else {
-                            "Note"
-                        };
-                        let on_remove = cx.listener(move |view, _ev, _w, cx| {
-                            view.annotations.remove(i);
-                            if let Some(path) = &view.book_path {
-                                let key = path.to_string_lossy().to_string();
-                                view.state.annotations.insert(key, view.annotations.clone());
-                                view.save_state();
-                            }
-                            view.load_current(cx);
-                            cx.notify();
-                        });
-                        v = v.child(
-                            v_flex()
-                                .w_full()
-                                .p_2()
-                                .gap_1()
-                                .rounded_md()
-                                .bg(palette.bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(8.0))
-                                                        .h(px(8.0))
-                                                        .rounded_full()
-                                                        .bg(swatch),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(palette.muted)
-                                                        .child(format!(
-                                                            "Sec {} · {kind_label}",
-                                                            sec + 1
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new(format!("delann{}", i))
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Close)
-                                                .tooltip("Remove")
-                                                .on_click(on_remove),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(format!("ann{}", i))
-                                        .small()
-                                        .ghost()
-                                        .justify_start()
-                                        .label(summary)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.current = sec;
-                                            view.load_current(cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        );
-                    }
-                }
-                v
-            }
-            SidebarMode::Search => {
-                let mut v = v_flex().gap_2p5().p_2p5();
-                v = v.child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(Input::new(&self.search_input).small().flex_1())
-                        .child(
-                            Button::new("dosearch")
-                                .small()
-                                .outline()
-                                .icon(IconName::Search)
-                                .on_click(on_search),
-                        ),
-                );
-                let on_toggle_regex = cx.listener(|view, _, _, cx| {
-                    view.search_regex = !view.search_regex;
-                    cx.notify();
-                });
-                let on_toggle_case = cx.listener(|view, _, _, cx| {
-                    view.search_case_sensitive = !view.search_case_sensitive;
-                    cx.notify();
-                });
-                let mut search_bar = h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .items_center()
-                    .child({
-                        let b = Button::new("toggleregex")
-                            .xsmall()
-                            .label(if self.search_regex {
-                                "Regex: on"
-                            } else {
-                                "Regex: off"
-                            })
-                            .tooltip("Toggle regular expression search");
-                        if self.search_regex {
-                            b.outline()
-                        } else {
-                            b.ghost()
-                        }
-                        .on_click(on_toggle_regex)
-                    })
-                    .child({
-                        let b = Button::new("togglecase")
-                            .xsmall()
-                            .icon(IconName::CaseSensitive)
-                            .label(if self.search_case_sensitive {
-                                "Match case"
-                            } else {
-                                "Case"
-                            })
-                            .tooltip("Toggle case-sensitive search");
-                        if self.search_case_sensitive {
-                            b.outline()
-                        } else {
-                            b.ghost()
-                        }
-                        .on_click(on_toggle_case)
-                    });
-                if !self.search_results.is_empty() {
-                    search_bar = search_bar.child(
-                        Button::new("exportsearchjson")
-                            .xsmall()
-                            .ghost()
-                            .label("Export JSON")
-                            .on_click(cx.listener(|view, _ev, window, cx| {
-                                view.export_search_results_json(window, cx)
-                            })),
-                    );
-                }
-                v = v.child(search_bar);
-                if self.search_results.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::Search,
-                        "Search this book",
-                        "Enter a word or phrase above to jump straight to matching passages.",
-                        palette,
-                    ));
-                } else {
-                    for (i, r) in self.search_results.iter().take(50).enumerate() {
-                        let sec = r.spine_index;
-                        let snippet = r.snippet.clone();
-                        v = v.child(
-                            Button::new(format!("sr{}", i))
-                                .small()
-                                .ghost()
-                                .justify_start()
-                                .label(format!("Sec {}: {}", sec + 1, snippet))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.current = sec;
-                                    view.load_current(cx);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-                v
-            }
-            SidebarMode::Footnotes => {
-                let mut v = v_flex().gap_2p5().p_2p5();
-                if self.cached_footnotes.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::Info,
-                        "No footnotes in section",
-                        "Footnotes and cross-file endnotes in the active section appear here.",
-                        palette,
-                    ));
-                } else {
-                    for (i, f) in self.cached_footnotes.iter().enumerate() {
-                        let text = if f.plain_text.trim().is_empty() {
-                            f.html_content.clone()
-                        } else {
-                            f.plain_text.clone()
-                        };
-                        let text_clone = text.clone();
-                        let label = f.label.clone();
-                        v = v.child(
-                            Button::new(format!("fn{}", i))
-                                .small()
-                                .ghost()
-                                .justify_start()
-                                .label(format!("{}: {}", label, text))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.show_modal(
-                                        &format!("Footnote {label}"),
-                                        text_clone.clone(),
-                                        cx,
-                                    );
-                                })),
-                        );
-                    }
-                }
-                v
-            }
-            SidebarMode::Dictionary => {
-                let mut v = v_flex().gap_2p5().p_2p5();
-                v = v.child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.muted)
-                                .child(
-                                    if !self.dict_registry.is_empty() || self.stardict.is_some() {
-                                        format!(
-                                            "Dict: {}",
-                                            if self.stardict_name.is_empty() {
-                                                "Loaded".to_string()
-                                            } else {
-                                                self.stardict_name.clone()
-                                            }
-                                        )
-                                    } else {
-                                        "Online + Offline Dict".into()
-                                    },
-                                ),
-                        )
-                        .child(
-                            Button::new("load_stardict")
-                                .xsmall()
-                                .outline()
-                                .label("Load dict\u{2026}")
-                                .tooltip("Load StarDict (.ifo) or FreeDict TEI (.tei, .xml)")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Dictionaries", &["ifo", "tei", "xml"])
-                                        .pick_file()
-                                    {
-                                        let ext = path
-                                            .extension()
-                                            .and_then(|e| e.to_str())
-                                            .unwrap_or("")
-                                            .to_ascii_lowercase();
-                                        let stem = path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("dict")
-                                            .to_string();
-                                        if ext == "tei" || ext == "xml" {
-                                            match ebook_rs::FreeDictProvider::from_file(&path) {
-                                                Ok(provider) => {
-                                                    view.dict_registry.register(provider);
-                                                    view.stardict_name = stem.clone();
-                                                    notify_simple(
-                                                        window,
-                                                        cx,
-                                                        "Dictionary loaded",
-                                                        format!("Loaded FreeDict {stem}"),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    notify_simple(
-                                                        window,
-                                                        cx,
-                                                        "Dict load failed",
-                                                        e.to_string(),
-                                                    );
-                                                }
-                                            }
-                                        } else if let Some(parent) = path.parent()
-                                            && let Ok(provider) =
-                                                ebook_rs::StarDictProvider::from_dir(parent, &stem)
-                                        {
-                                            view.dict_registry.register(provider);
-                                            view.stardict_name = stem.clone();
-                                            notify_simple(
-                                                window,
-                                                cx,
-                                                "Dictionary loaded",
-                                                format!("Loaded StarDict {stem}"),
-                                            );
-                                        } else {
-                                            match StarDict::load(&path) {
-                                                Ok(sd) => {
-                                                    view.stardict_name = stem;
-                                                    view.stardict = Some(sd);
-                                                    notify_simple(
-                                                        window,
-                                                        cx,
-                                                        "Dictionary loaded",
-                                                        format!("Loaded {}", view.stardict_name),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    notify_simple(
-                                                        window,
-                                                        cx,
-                                                        "Dict load failed",
-                                                        e,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
-                v = v.child(Input::new(&self.dictionary_input).small());
-                let on_lookup = cx.listener(|view, _ev, _w, cx| {
-                    let word = view.dictionary_input.read(cx).value().to_string();
-                    view.lookup_word(&word, cx);
-                });
-                let on_lookup_sel = cx.listener(|view, _ev, window, cx| {
-                    let word = Self::selected_text(window, cx);
-                    if word.trim().is_empty() {
-                        view.dictionary_result = "Select a word first".into();
-                        cx.notify();
-                        return;
-                    }
-                    view.dictionary_input.update(cx, |s, cx| {
-                        s.set_value(word.clone(), window, cx);
-                    });
-                    view.lookup_word(word.trim(), cx);
-                });
-                let on_wiki = cx.listener(|view, _ev, _w, cx| {
-                    let word = view.dictionary_input.read(cx).value().to_string();
-                    let word = word.trim().to_string();
-                    if word.is_empty() {
-                        return;
-                    }
-                    view.dictionary_result =
-                        format!("Searching Wikipedia for \u{201c}{}\u{201d}...", word);
-                    cx.notify();
-                    let bg = cx.background_executor().clone();
-                    cx.spawn(async move |view, cx| {
-                        let res = bg
-                            .spawn(async move { fetch_wikipedia_summary(&word) })
-                            .await;
-                        let _ = view.update(cx, |view, cx| {
-                            view.dictionary_result = res;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                });
-                let on_translate = cx.listener(|view, _ev, _w, cx| {
-                    let text = view.dictionary_input.read(cx).value().to_string();
-                    let text = text.trim().to_string();
-                    if text.is_empty() {
-                        return;
-                    }
-                    view.dictionary_result = format!("Translating \u{201c}{}\u{201d}...", text);
-                    cx.notify();
-                    let bg = cx.background_executor().clone();
-                    cx.spawn(async move |view, cx| {
-                        let res = bg.spawn(async move { fetch_translation(&text) }).await;
-                        let _ = view.update(cx, |view, cx| {
-                            view.dictionary_result = res;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                });
-                v = v.child(
-                    h_flex()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .child(
-                            Button::new("lookup")
-                                .small()
-                                .outline()
-                                .label("Lookup")
-                                .on_click(on_lookup),
-                        )
-                        .child(
-                            Button::new("lookup-sel")
-                                .xsmall()
-                                .ghost()
-                                .label("From selection")
-                                .on_click(on_lookup_sel),
-                        )
-                        .child(
-                            Button::new("wiki")
-                                .xsmall()
-                                .ghost()
-                                .label("Wikipedia")
-                                .on_click(on_wiki),
-                        )
-                        .child(
-                            Button::new("translate")
-                                .xsmall()
-                                .ghost()
-                                .label("Translate")
-                                .on_click(on_translate),
-                        ),
-                );
-                if self.dictionary_result.is_empty() {
-                    v = v.child(empty_state(
-                        IconName::Globe,
-                        "Look up any word",
-                        "Type a word or select text in the book to define, search Wikipedia, or translate.",
-                        palette,
-                    ));
-                } else {
-                    v = v.child(
-                        div()
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(palette.bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_xs()
-                            .child(self.dictionary_result.clone()),
-                    );
-                }
-                v
-            }
-        };
-
+        let sidebar = self.render_sidebar(palette, window, cx);
         let sb_selected_idx = match self.sidebar_mode {
             SidebarMode::Contents => 0,
             SidebarMode::Bookmarks => 1,
@@ -4140,17 +2770,17 @@ impl Render for ReaderView {
             SidebarMode::Dictionary => 5,
         };
         let sb_title = match self.sidebar_mode {
-            SidebarMode::Contents => format!("Contents · {}", self.toc_items.len()),
-            SidebarMode::Bookmarks => format!("Bookmarks · {}", self.bookmarks.len()),
-            SidebarMode::Annotations => format!("Notes · {}", self.annotations.len()),
+            SidebarMode::Contents => format!("Contents Â· {}", self.toc_items.len()),
+            SidebarMode::Bookmarks => format!("Bookmarks Â· {}", self.bookmarks.len()),
+            SidebarMode::Annotations => format!("Notes Â· {}", self.annotations.len()),
             SidebarMode::Search => {
                 if self.search_results.is_empty() {
                     "Search".to_string()
                 } else {
-                    format!("Search · {}", self.search_results.len())
+                    format!("Search Â· {}", self.search_results.len())
                 }
             }
-            SidebarMode::Footnotes => format!("Footnotes · {}", self.cached_footnotes.len()),
+            SidebarMode::Footnotes => format!("Footnotes Â· {}", self.cached_footnotes.len()),
             SidebarMode::Dictionary => "Dictionary".to_string(),
         };
 
@@ -4302,7 +2932,7 @@ impl Render for ReaderView {
                         .text_color(palette.fg)
                         .child(book_title_short),
                 )
-                .child(div().text_sm().text_color(palette.muted).child("·"))
+                .child(div().text_sm().text_color(palette.muted).child("Â·"))
                 .child(div().text_sm().text_color(palette.muted).child(ch.clone()))
                 .into_any_element(),
             _ => div()
@@ -4336,45 +2966,91 @@ impl Render for ReaderView {
             }))
         };
 
-        let aa_btn = {
-            let b = Button::new("aa")
-                .small()
-                .icon(IconName::ALargeSmall)
-                .tooltip("Appearance & typography (P)");
-            let b = if self.panel == Panel::Typography {
-                b.outline()
-            } else {
-                b.ghost()
-            };
-            b.on_click(cx.listener(|view, _, _, cx| {
-                view.panel = if view.panel == Panel::Typography {
-                    Panel::None
-                } else {
-                    Panel::Typography
-                };
-                cx.notify();
-            }))
-        };
+        let aa_btn = Button::new("aa")
+            .small()
+            .ghost()
+            .icon(IconName::ALargeSmall)
+            .tooltip("Appearance & typography (P)");
 
-        let more_btn = {
-            let b = Button::new("more")
-                .small()
-                .icon(IconName::Ellipsis)
-                .tooltip("Book actions & navigation");
-            let b = if self.panel == Panel::Actions {
-                b.outline()
-            } else {
-                b.ghost()
-            };
-            b.on_click(cx.listener(|view, _, _, cx| {
-                view.panel = if view.panel == Panel::Actions {
-                    Panel::None
-                } else {
-                    Panel::Actions
-                };
-                cx.notify();
-            }))
-        };
+        let rtl_mode = self.rtl_mode;
+        let more_btn = Button::new("more")
+            .small()
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .tooltip("Book actions & navigation")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, _cx| {
+                menu.label("Book")
+                    .menu_with_icon("Book info\u{2026}", IconName::Info, Box::new(BookInfo))
+                    .menu_with_icon(
+                        "X-Ray entities\u{2026}",
+                        IconName::Search,
+                        Box::new(ShowXRay),
+                    )
+                    .menu_with_icon(
+                        "Validate structure\u{2026}",
+                        IconName::Check,
+                        Box::new(ValidateBook),
+                    )
+                    .menu_with_icon(
+                        "Citations\u{2026}",
+                        IconName::FileText,
+                        Box::new(ShowCitations),
+                    )
+                    .menu_with_icon(
+                        "Export / Convert\u{2026}",
+                        IconName::BookOpen,
+                        Box::new(OpenExport),
+                    )
+                    .menu_with_icon(
+                        "Optimize EPUB\u{2026}",
+                        IconName::RotateCw,
+                        Box::new(OptimizeEpub),
+                    )
+                    .menu_with_icon(
+                        "Export notes\u{2026}",
+                        IconName::FileText,
+                        Box::new(ExportNotes),
+                    )
+                    .separator()
+                    .label("Reading & Window")
+                    .menu_with_icon("Copy selection", IconName::Copy, Box::new(CopySelection))
+                    .menu_with_check("Reading flow: RTL", rtl_mode, Box::new(ToggleRtl))
+                    .menu_with_icon(
+                        "Open file\u{2026}",
+                        IconName::FolderOpen,
+                        Box::new(OpenFile),
+                    )
+                    .menu_with_icon("Fullscreen", IconName::Maximize, Box::new(ToggleFullscreen))
+                    .menu("New window", Box::new(NewWindow))
+                    .separator()
+                    .label("Sync")
+                    .menu_with_icon(
+                        "Export sync JSON\u{2026}",
+                        IconName::Copy,
+                        Box::new(ExportSync),
+                    )
+                    .menu_with_icon(
+                        "Import sync JSON\u{2026}",
+                        IconName::FolderOpen,
+                        Box::new(ImportSync),
+                    )
+                    .menu_with_icon(
+                        "Export KOReader progress\u{2026}",
+                        IconName::Copy,
+                        Box::new(ExportKoreader),
+                    )
+                    .menu_with_icon(
+                        "Import KOReader progress\u{2026}",
+                        IconName::FolderOpen,
+                        Box::new(ImportKoreader),
+                    )
+                    .separator()
+                    .menu_with_icon(
+                        "Keyboard shortcuts",
+                        IconName::Info,
+                        Box::new(ShowShortcuts),
+                    )
+            });
 
         let tts_btn = {
             let b = if self.tts_speaking {
@@ -4390,90 +3066,21 @@ impl Render for ReaderView {
             b.on_click(cx.listener(|v, _, window, cx| v.toggle_tts(window, cx)))
         };
 
-        let right_controls = h_flex()
-            .gap_1()
-            .items_center()
-            .child(find_btn)
-            .child(
-                Button::new("bm")
-                    .small()
-                    .ghost()
-                    .icon(if is_bm {
-                        IconName::StarFill
-                    } else {
-                        IconName::Star
-                    })
-                    .tooltip("Toggle bookmark (Ctrl+B)")
-                    .on_click(on_bm),
-            )
-            .child(
-                Button::new("highlight")
-                    .small()
-                    .ghost()
-                    .label("Highlight")
-                    .tooltip("Highlight selected text")
-                    .on_click(on_highlight),
-            )
-            .child(highlight_dot(
-                "hl-col".to_string(),
-                &self.highlight_color,
-                true,
-                palette.border,
-                cx.listener(|v, _, _, cx| v.cycle_highlight_color(cx)),
-            ))
-            .child(tts_btn)
-            .child(Separator::vertical().h(px(16.0)).color(palette.border))
-            .child(
-                Button::new("hdr-theme-toggle")
-                    .small()
-                    .ghost()
-                    .icon(if is_dark {
-                        IconName::Sun
-                    } else {
-                        IconName::Moon
-                    })
-                    .tooltip("Switch Light / Dark theme (M)")
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.set_theme(if is_dark { "Light" } else { "Dark" }, cx);
-                    })),
-            )
-            .child(aa_btn)
-            .child(
-                Button::new("zen-hdr")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Maximize)
-                    .tooltip("Distraction-free Zen mode (Z)")
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_zen_mode(cx))),
-            )
-            .child(more_btn);
-
-        let header = h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_1p5()
-            .bg(palette.surface)
-            .border_b_1()
-            .border_color(palette.border)
-            .child(left_controls)
-            .child(header_title_el)
-            .child(right_controls);
-
         let mut theme_grid = h_flex().gap_2().flex_wrap();
         for &(theme_name, short_label) in THEME_PRESETS {
             let selected = self.theme == theme_name;
             let name_owned = theme_name.to_string();
             let swatch_palette = theme_palette_for(theme_name, &self.custom_bg, &self.custom_fg);
+            let on_sw = cx.listener(move |v, _, _, cx| v.set_theme(&name_owned, cx));
             theme_grid = theme_grid.child(theme_swatch(
                 format!("th-sw-{theme_name}"),
                 short_label,
                 swatch_palette,
                 selected,
                 palette.fg,
-                cx.listener(move |v, _, _, cx| v.set_theme(&name_owned, cx)),
+                on_sw,
+                window,
+                cx,
             ));
         }
 
@@ -4817,328 +3424,96 @@ impl Render for ReaderView {
                     .into_any_element(),
             ));
 
-        let actions_popover = v_flex()
-            .w(px(268.0))
-            .gap_1p5()
-            .p_3()
-            .rounded_lg()
+        let aa_popover = Popover::new("aa-pop")
+            .anchor(Anchor::TopRight)
+            .trigger(aa_btn)
+            .open(self.panel == Panel::Typography)
+            .on_open_change(cx.listener(|v, open: &bool, _, cx| {
+                v.panel = if *open {
+                    Panel::Typography
+                } else {
+                    Panel::None
+                };
+                cx.notify();
+            }))
+            .child(typography_popover);
+
+        let right_controls = h_flex()
+            .gap_1()
+            .items_center()
+            .child(find_btn)
+            .child(
+                Button::new("bm")
+                    .small()
+                    .ghost()
+                    .icon(if is_bm {
+                        IconName::StarFill
+                    } else {
+                        IconName::Star
+                    })
+                    .tooltip("Toggle bookmark (Ctrl+B)")
+                    .on_click(on_bm),
+            )
+            .child(
+                Button::new("highlight")
+                    .small()
+                    .ghost()
+                    .label("Highlight")
+                    .tooltip("Highlight selected text")
+                    .on_click(on_highlight),
+            )
+            .child({
+                let on_hl_dot = cx.listener(|v, _, _, cx| v.cycle_highlight_color(cx));
+                highlight_dot(
+                    "hl-col".to_string(),
+                    &self.highlight_color,
+                    true,
+                    palette.border,
+                    on_hl_dot,
+                    window,
+                    cx,
+                )
+            })
+            .child(tts_btn)
+            .child(Separator::vertical().h(px(16.0)).color(palette.border))
+            .child(
+                Button::new("hdr-theme-toggle")
+                    .small()
+                    .ghost()
+                    .icon(if is_dark {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    })
+                    .tooltip("Switch Light / Dark theme (M)")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.set_theme(if is_dark { "Light" } else { "Dark" }, cx);
+                    })),
+            )
+            .child(aa_popover)
+            .child(
+                Button::new("zen-hdr")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Maximize)
+                    .tooltip("Distraction-free Zen mode (Z)")
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_zen_mode(cx))),
+            )
+            .child(more_btn);
+
+        let header = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1p5()
             .bg(palette.surface)
-            .text_color(palette.fg)
-            .border_1()
+            .border_b_1()
             .border_color(palette.border)
-            .shadow_lg()
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.muted)
-                    .child("NAVIGATE"),
-            )
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(Input::new(&self.goto_input).small().flex_1())
-                    .child(
-                        Button::new("go")
-                            .small()
-                            .outline()
-                            .label("Go")
-                            .on_click(cx.listener(|v, _ev, _w, cx| {
-                                let s = v.goto_input.read(cx).value().trim().to_string();
-                                if s.ends_with('%') {
-                                    if let Ok(pct) = s.trim_end_matches('%').trim().parse::<f32>()
-                                        && let Some(book) = &v.book
-                                    {
-                                        let total = book.sections().len();
-                                        if total > 0 {
-                                            let idx =
-                                                ((pct / 100.0) * (total as f32)).round() as usize;
-                                            v.jump(idx.min(total.saturating_sub(1)), cx);
-                                        }
-                                    }
-                                } else if let Ok(n) = s.parse::<usize>() {
-                                    v.jump(n.saturating_sub(1), cx);
-                                }
-                                v.panel = Panel::None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(Separator::horizontal().color(palette.border))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.muted)
-                    .child("BOOK"),
-            )
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        Button::new("info")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Info)
-                            .label("Book info\u{2026}")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                if let Some(body) = v.book_info_body() {
-                                    v.show_modal("Book info", body, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xray")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Search)
-                            .label("X-Ray entities\u{2026}")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                if let Some(book) = &v.book {
-                                    v.xray_modal = Some(book.build_xray(40));
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("validate")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Check)
-                            .label("Validate structure\u{2026}")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                if let Some(body) = v.validation_body() {
-                                    v.show_modal("Validation", body, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("citations")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::FileText)
-                            .label("Citations\u{2026}")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                if let Some(body) = v.citations_body() {
-                                    v.show_modal("Citations (BibTeX, APA, MLA, Chicago)", body, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("exportbook")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::BookOpen)
-                            .label("Export / Convert\u{2026}")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                v.export_modal = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("optimizeepub")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::RotateCw)
-                            .label("Optimize EPUB\u{2026}")
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.panel = Panel::None;
-                                v.optimize_epub(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("export")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::FileText)
-                            .label("Export notes\u{2026}")
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.panel = Panel::None;
-                                v.export_annotations(window, cx);
-                            })),
-                    ),
-            )
-            .child(Separator::horizontal().color(palette.border))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.muted)
-                    .child("READING & WINDOW"),
-            )
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        Button::new("copy-act")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Copy)
-                            .label("Copy selection")
-                            .on_click(on_copy),
-                    )
-                    .child(
-                        Button::new("flow-act")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .label(if self.rtl_mode {
-                                "Reading flow: RTL"
-                            } else {
-                                "Reading flow: LTR"
-                            })
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.rtl_mode = !v.rtl_mode;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("open-act")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::FolderOpen)
-                            .label("Open file\u{2026}")
-                            .on_click(on_open),
-                    )
-                    .child(
-                        Button::new("fs")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Maximize)
-                            .label("Fullscreen (F11)")
-                            .on_click(on_fs),
-                    )
-                    .child(
-                        Button::new("newwin")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .label("New window")
-                            .on_click(cx.listener(|_view, _ev, _window, cx| {
-                                let options = window_options();
-                                cx.open_window(options, |window, cx| {
-                                    let view = cx.new(|cx| ReaderView::new(window, cx));
-                                    cx.new(|cx| Root::new(view, window, cx))
-                                })
-                                .ok();
-                            })),
-                    )
-                    .child(
-                        Button::new("sync-export")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Copy)
-                            .label("Export sync JSON\u{2026}")
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.panel = Panel::None;
-                                v.sync_state();
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("eparna-sync.json")
-                                    .add_filter("JSON", &["json"])
-                                    .save_file()
-                                {
-                                    let sync = build_sync_state(&v.state);
-                                    match serde_json::to_string_pretty(&sync)
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|s| {
-                                            std::fs::write(&path, s).map_err(|e| e.to_string())
-                                        }) {
-                                        Ok(()) => notify_simple(
-                                            window,
-                                            cx,
-                                            "Sync Exported",
-                                            format!("{}", path.display()),
-                                        ),
-                                        Err(e) => {
-                                            notify_simple(window, cx, "Sync Export Failed", e)
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("sync-import")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::FolderOpen)
-                            .label("Import sync JSON\u{2026}")
-                            .on_click(cx.listener(|v, _, window, cx| {
-                                v.panel = Panel::None;
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("JSON", &["json"])
-                                    .pick_file()
-                                {
-                                    match std::fs::read_to_string(&path)
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|s| {
-                                            serde_json::from_str::<ebook_rs::SyncState>(&s)
-                                                .map_err(|e| e.to_string())
-                                        }) {
-                                        Ok(remote) => {
-                                            let count = merge_sync_state(&mut v.state, &remote);
-                                            v.save_state();
-                                            notify_simple(
-                                                window,
-                                                cx,
-                                                "Sync Merged",
-                                                format!("Updated {count} book(s)"),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            notify_simple(window, cx, "Sync Import Failed", e)
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("sc-modal")
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Info)
-                            .label("Keyboard shortcuts (?)")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.panel = Panel::None;
-                                v.show_shortcuts_modal(cx);
-                            })),
-                    ),
-            );
+            .child(left_controls)
+            .child(header_title_el)
+            .child(right_controls);
 
         // In-page search bar
         let find_bar = if self.show_find_bar {
@@ -5156,7 +3531,7 @@ impl Render for ReaderView {
                         .small()
                         .text_color(palette.muted),
                 )
-                .child(Input::new(&self.find_in_page_input).small().w(px(240.0)))
+                .child(Input::new(&self.find_in_page_input).small().w(rems(15.0)))
                 .child(
                     Button::new("find-hl")
                         .small()
@@ -5199,52 +3574,6 @@ impl Render for ReaderView {
             div().into_any_element()
         };
 
-        let floating_popover: Option<AnyElement> = match self.panel {
-            Panel::Typography => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, _, _, cx| {
-                            v.panel = Panel::None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(50.0))
-                            .right(px(12.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(typography_popover),
-                    )
-                    .into_any_element(),
-            ),
-            Panel::Actions => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, _, _, cx| {
-                            v.panel = Panel::None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(50.0))
-                            .right(px(12.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(actions_popover),
-                    )
-                    .into_any_element(),
-            ),
-            Panel::None => None,
-        };
-
         let dom2 = if self.two_page {
             self.cached_dom2
                 .as_ref()
@@ -5256,9 +3585,9 @@ impl Render for ReaderView {
         let view = cx.entity().clone();
         let on_link_click: crate::renderer::LinkClickCallback = std::sync::Arc::new({
             let view = view.clone();
-            move |url: &str, _window: &mut Window, cx: &mut App| {
+            move |url: &str, window: &mut Window, cx: &mut App| {
                 let url = url.to_string();
-                view.update(cx, |v, cx| v.handle_link_click(&url, cx));
+                view.update(cx, |v, cx| v.handle_link_click(&url, window, cx));
             }
         });
         let active_search = if self.active_search_query.trim().is_empty() {
@@ -5425,9 +3754,9 @@ impl Render for ReaderView {
                         .scrollable(true)
                         .on_link_click({
                             let view = view.clone();
-                            move |url, _event, _window, cx| {
+                            move |url, _event, window, cx| {
                                 let url = url.to_string();
-                                view.update(cx, |v, cx| v.handle_link_click(&url, cx));
+                                view.update(cx, |v, cx| v.handle_link_click(&url, window, cx));
                             }
                         }),
                 )
@@ -5564,13 +3893,7 @@ impl Render for ReaderView {
 
         let sidebar_w = self.sidebar_width;
         let sidebar_panel = div()
-            .w(px(sidebar_w))
-            .min_w(px(sidebar_w))
-            .max_w(px(sidebar_w))
-            .flex_shrink(0.0)
-            .h_full()
-            .border_r_1()
-            .border_color(palette.border)
+            .size_full()
             .bg(palette.surface)
             .overflow_hidden()
             .child(
@@ -5584,14 +3907,22 @@ impl Render for ReaderView {
             );
 
         let body = if self.zen_mode || !self.sidebar_open {
-            h_flex().flex_1().size_full().min_w(px(0.0)).child(content)
-        } else {
             h_flex()
                 .flex_1()
                 .size_full()
                 .min_w(px(0.0))
-                .child(sidebar_panel)
                 .child(content)
+                .into_any_element()
+        } else {
+            h_resizable("reader-split")
+                .child(
+                    resizable_panel()
+                        .size(px(sidebar_w))
+                        .size_range(px(180.0)..px(480.0))
+                        .child(sidebar_panel),
+                )
+                .child(resizable_panel().child(content))
+                .into_any_element()
         };
 
         let on_key = cx.listener(|view, event: &KeyDownEvent, window, cx| {
@@ -5602,36 +3933,72 @@ impl Render for ReaderView {
             if key == "escape" {
                 if view.command_palette_open {
                     view.command_palette_open = false;
-                    cx.notify();
-                } else if view.passphrase_modal {
-                    view.cancel_passphrase(cx);
-                } else if view.export_modal {
-                    view.export_modal = false;
-                    cx.notify();
-                } else if view.xray_modal.is_some() {
-                    view.xray_modal = None;
+                    view.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if view.footnote_popover.is_some() {
                     view.footnote_popover = None;
+                    view.focus_handle.focus(window, cx);
                     cx.notify();
-                } else if view.modal.is_some() {
-                    view.close_modal(cx);
                 } else if view.show_find_bar {
                     view.show_find_bar = false;
                     view.active_search_query.clear();
                     view.load_current(cx);
+                    view.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if view.zen_mode {
                     view.zen_mode = false;
                     cx.notify();
                 } else if view.panel != Panel::None {
                     view.panel = Panel::None;
+                    view.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if !view.show_library {
                     window.set_window_title("eParna");
                     view.go_library(cx);
                 }
                 return;
+            } else if view.command_palette_open {
+                match key.as_str() {
+                    "arrowup" | "up" => {
+                        view.command_palette_selected =
+                            view.command_palette_selected.saturating_sub(1);
+                        cx.notify();
+                        return;
+                    }
+                    "arrowdown" | "down" => {
+                        let cp_q = view
+                            .command_palette_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_ascii_lowercase();
+                        let len = view.command_palette_entries(&cp_q).len();
+                        if len > 0 {
+                            view.command_palette_selected =
+                                (view.command_palette_selected + 1).min(len - 1);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        let cp_q = view
+                            .command_palette_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_ascii_lowercase();
+                        let entries = view.command_palette_entries(&cp_q);
+                        let sel = view
+                            .command_palette_selected
+                            .min(entries.len().saturating_sub(1));
+                        if let Some((_, _, entry)) = entries.into_iter().nth(sel) {
+                            view.execute_cp_entry(entry, window, cx);
+                            view.focus_handle.focus(window, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
             if ctrl {
                 match key.as_str() {
@@ -5703,8 +4070,8 @@ impl Render for ReaderView {
                         }
                     }
                     "f11" => view.toggle_fullscreen(window, cx),
-                    "?" | "f1" => view.show_shortcuts_modal(cx),
-                    "/" if event.keystroke.modifiers.shift => view.show_shortcuts_modal(cx),
+                    "?" | "f1" => view.show_shortcuts_modal(window, cx),
+                    "/" if event.keystroke.modifiers.shift => view.show_shortcuts_modal(window, cx),
                     "+" | "=" => view.adjust_font_size(1.0, cx),
                     "-" | "_" => view.adjust_font_size(-1.0, cx),
                     "m" if !view.show_library => view.cycle_theme(cx),
@@ -5736,384 +4103,9 @@ impl Render for ReaderView {
             }
         });
 
-        let overlay: Option<AnyElement> =
-            if self.export_modal {
-                const EXPORT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-                    (
-                        "E-Readers",
-                        &[
-                            ("EPUB 3", "epub"),
-                            ("Kobo KEPUB", "kepub.epub"),
-                            ("Amazon KFX", "kfx"),
-                            ("Kindle MOBI", "mobi"),
-                            ("Kindle AZW3", "azw3"),
-                        ],
-                    ),
-                    (
-                        "Documents",
-                        &[
-                            ("PDF", "pdf"),
-                            ("Word DOCX", "docx"),
-                            ("OpenDocument ODT", "odt"),
-                            ("Rich Text RTF", "rtf"),
-                            ("PowerPoint PPTX", "pptx"),
-                            ("FictionBook 2", "fb2"),
-                        ],
-                    ),
-                    (
-                        "Markup & Web",
-                        &[
-                            ("Markdown", "md"),
-                            ("Plain Text", "txt"),
-                            ("HTML5", "html"),
-                            ("HTMLZ", "htmlz"),
-                            ("TXTZ", "txtz"),
-                            ("OEB Package", "oeb"),
-                            ("ZIP Bundle", "zip"),
-                        ],
-                    ),
-                    (
-                        "Academic & Technical",
-                        &[
-                            ("LaTeX (.tex)", "tex"),
-                            ("Typst (.typ)", "typ"),
-                            ("AsciiDoc (.adoc)", "adoc"),
-                            ("Org-mode (.org)", "org"),
-                            ("reST (.rst)", "rst"),
-                        ],
-                    ),
-                    (
-                        "Legacy & AI",
-                        &[
-                            ("Microsoft Reader (.lit)", "lit"),
-                            ("PalmDB (.pdb)", "pdb"),
-                            ("PMLZ", "pmlz"),
-                            ("Rocket eBook (.rb)", "rb"),
-                            ("Psion TCR", "tcr"),
-                            ("RAG Chunks (.json)", "json"),
-                            ("WebPub Manifest (.webpub.json)", "webpub.json"),
-                        ],
-                    ),
-                ];
-                let mut groups_col = v_flex().gap_3();
-                for &(group_name, formats) in EXPORT_GROUPS {
-                    let mut row = h_flex().gap_2().flex_wrap();
-                    for &(label, ext) in formats {
-                        if !is_supported_output_format(ext) {
-                            continue;
-                        }
-                        let lbl = label.to_string();
-                        let ext_s = ext.to_string();
-                        row = row.child(
-                            Button::new(format!("exp-fmt-{ext}"))
-                                .outline()
-                                .label(label)
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    v.export_book_as(&lbl, &ext_s, window, cx);
-                                })),
-                        );
-                    }
-                    groups_col = groups_col.child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.muted)
-                                    .child(group_name.to_uppercase()),
-                            )
-                            .child(row),
-                    );
-                }
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000088))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, cx| {
-                                v.export_modal = false;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(640.0))
-                                .max_h(px(560.0))
-                                .gap_3()
-                                .rounded_lg()
-                                .bg(palette.bg)
-                                .text_color(palette.fg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .p_4()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(16.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child("Export / Convert Book"),
-                                        )
-                                        .child(
-                                            Button::new("exp-modal-x")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Close)
-                                                .tooltip("Close (Esc)")
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.export_modal = false;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("exp-modal-scroll")
-                                        .flex_1()
-                                        .overflow_y_scrollbar()
-                                        .child(groups_col),
-                                )
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            Button::new("exp-all-dialog")
-                                                .ghost()
-                                                .label("Custom filename\u{2026}")
-                                                .on_click(cx.listener(|v, _, window, cx| {
-                                                    v.export_modal = false;
-                                                    v.export_book_dialog(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("exp-modal-close")
-                                                .ghost()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.export_modal = false;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            } else if let Some(xray) = &self.xray_modal {
-                let mut list = v_flex().gap_2();
-                if xray.entities.is_empty() {
-                    list = list.child(empty_state(
-                        IconName::Search,
-                        "No recurring entities",
-                        "No recurring characters, places, or key terms were detected in this book.",
-                        palette,
-                    ));
-                } else {
-                    for (i, entity) in xray.entities.iter().enumerate() {
-                        let mut ch_row = h_flex().gap_1().flex_wrap().items_center();
-                        for &sec_idx in entity.chapters.iter().take(6) {
-                            ch_row = ch_row.child(
-                                Button::new(format!("xray-{i}-sec-{sec_idx}"))
-                                    .xsmall()
-                                    .outline()
-                                    .label(format!("Sec {}", sec_idx + 1))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.xray_modal = None;
-                                        v.jump(sec_idx, cx);
-                                    })),
-                            );
-                        }
-                        let mut card = v_flex()
-                            .w_full()
-                            .p_2p5()
-                            .gap_1p5()
-                            .rounded_md()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(entity.name.clone()),
-                                            )
-                                            .child(
-                                                Tag::secondary()
-                                                    .xsmall()
-                                                    .child(entity.kind.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted)
-                                            .child(format!("{} mentions", entity.count)),
-                                    ),
-                            );
-                        let excerpt = entity.first_appearance.excerpt.trim();
-                        if !excerpt.is_empty() {
-                            card = card.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(format!("\"{excerpt}\"")),
-                            );
-                        }
-                        if !entity.chapters.is_empty() {
-                            card = card.child(ch_row);
-                        }
-                        list = list.child(card);
-                    }
-                }
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000088))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, cx| {
-                                v.xray_modal = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(640.0))
-                                .max_h(px(560.0))
-                                .gap_3()
-                                .rounded_lg()
-                                .bg(palette.bg)
-                                .text_color(palette.fg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .p_4()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_base()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child("X-Ray Entities"),
-                                                )
-                                                .child(Tag::secondary().xsmall().child(format!(
-                                                    "{} total",
-                                                    xray.total_entities
-                                                ))),
-                                        )
-                                        .child(
-                                            Button::new("xray-modal-x")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Close)
-                                                .tooltip("Close (Esc)")
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.xray_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("xray-modal-scroll")
-                                        .flex_1()
-                                        .overflow_y_scrollbar()
-                                        .child(list),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            } else if self.modal.is_some() {
-                self.render_modal_overlay(palette, cx)
-            } else if self.passphrase_modal {
-                Some(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000088))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, cx| v.cancel_passphrase(cx)),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(420.0))
-                                .gap_3()
-                                .rounded_lg()
-                                .bg(palette.bg)
-                                .text_color(palette.fg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .p_4()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Passphrase required"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(palette.muted)
-                                        .child(self.passphrase_error.clone()),
-                                )
-                                .child(Input::new(&self.passphrase_input))
-                                .child(h_flex().justify_end().gap_2().children([
-                                    Button::new("pp-cancel").ghost().label("Cancel").on_click(
-                                        cx.listener(|v, _, _, cx| v.cancel_passphrase(cx)),
-                                    ),
-                                    Button::new("pp-submit").primary().label("Open").on_click(
-                                        cx.listener(|v, _, window, cx| {
-                                            v.submit_passphrase(window, cx)
-                                        }),
-                                    ),
-                                ])),
-                        )
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
-
         let mut status_left_line = if self.paginated_mode {
             format!(
-                "{status_left}  ·  Page {}/{}",
+                "{status_left}  Â·  Page {}/{}",
                 (self.current_page + 1).min(self.total_pages.max(1)),
                 self.total_pages.max(1)
             )
@@ -6121,7 +4113,7 @@ impl Render for ReaderView {
             status_left
         };
         if !self.selection_status.is_empty() {
-            status_left_line = format!("{status_left_line}  ·  {}", self.selection_status);
+            status_left_line = format!("{status_left_line}  Â·  {}", self.selection_status);
         }
 
         let total_secs = self.book.as_ref().map(|b| b.sections().len()).unwrap_or(0);
@@ -6130,7 +4122,7 @@ impl Render for ReaderView {
             move |pct: f32| {
                 let sec_num =
                     (((pct / 100.0) * total_secs as f32).floor() as usize + 1).min(total_secs);
-                format!("Sec {sec_num}/{total_secs} · {pct:.1}%")
+                format!("Sec {sec_num}/{total_secs} Â· {pct:.1}%")
             }
         });
         let scrubber_seek = std::sync::Arc::new({
@@ -6214,13 +4206,9 @@ impl Render for ReaderView {
                                     .xsmall()
                                     .ghost()
                                     .label(format!("{progress:.1}%"))
-                                    .tooltip("Go to section or percentage")
+                                    .tooltip("Open command palette (Ctrl+K)")
                                     .on_click(cx.listener(|v, _, _, cx| {
-                                        v.panel = if v.panel == Panel::Actions {
-                                            Panel::None
-                                        } else {
-                                            Panel::Actions
-                                        };
+                                        v.command_palette_open = !v.command_palette_open;
                                         cx.notify();
                                     })),
                             )
@@ -6239,13 +4227,7 @@ impl Render for ReaderView {
                     ),
             );
 
-        let mut root = if self.zen_mode
-            && self.modal.is_none()
-            && self.xray_modal.is_none()
-            && !self.passphrase_modal
-            && !self.export_modal
-            && !self.command_palette_open
-        {
+        let mut root = if self.zen_mode && !self.command_palette_open {
             v_flex()
                 .relative()
                 .size_full()
@@ -6254,6 +4236,97 @@ impl Render for ReaderView {
                 .bg(bg)
                 .text_color(fg)
                 .track_focus(&self.focus_handle)
+                .key_context("ReaderView")
+                .on_action(cx.listener(|v, _: &BookInfo, window, cx| {
+                    if let Some(body) = v.book_info_body() {
+                        v.show_modal("Book info", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ShowXRay, window, cx| {
+                    v.open_xray_dialog(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ValidateBook, window, cx| {
+                    if let Some(body) = v.validation_body() {
+                        v.show_modal("Validation", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ShowCitations, window, cx| {
+                    if let Some(body) = v.citations_body() {
+                        v.show_modal("Citations (BibTeX, APA, MLA, Chicago)", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &OpenExport, window, cx| {
+                    v.open_export_dialog(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &OptimizeEpub, window, cx| {
+                    v.optimize_epub(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ExportNotes, window, cx| {
+                    v.export_annotations(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &CopySelection, window, cx| {
+                    v.copy_selection(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleRtl, _, cx| {
+                    v.toggle_rtl(cx);
+                }))
+                .on_action(cx.listener(|v, _: &OpenFile, window, cx| {
+                    if let Some(path) = pick_ebook_file() {
+                        v.open_file(path, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleFullscreen, window, cx| {
+                    v.toggle_fullscreen(window, cx);
+                }))
+                .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
+                    let options = window_options();
+                    cx.spawn(async move |_, cx| {
+                        let _ = cx
+                            .open_window(options, |window, cx| {
+                                let view = cx.new(|cx| ReaderView::new(window, cx));
+                                cx.new(|cx| Root::new(view, window, cx))
+                            })
+                            .await;
+                    })
+                    .detach();
+                }))
+                .on_action(cx.listener(|v, _: &ExportSync, window, cx| {
+                    v.export_sync_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ImportSync, window, cx| {
+                    v.import_sync_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ExportKoreader, window, cx| {
+                    v.export_koreader_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ImportKoreader, window, cx| {
+                    v.import_koreader_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ShowShortcuts, window, cx| {
+                    v.show_shortcuts_modal(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleFindBar, _, cx| {
+                    v.show_find_bar = !v.show_find_bar;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|v, _: &ToggleBookmark, window, cx| {
+                    v.toggle_bookmark(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleCommandPalette, _, cx| {
+                    if !v.show_library {
+                        v.command_palette_open = !v.command_palette_open;
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleZenMode, _, cx| {
+                    if !v.show_library {
+                        v.toggle_zen_mode(cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleSidebar, _, cx| {
+                    v.sidebar_open = !v.sidebar_open;
+                    cx.notify();
+                }))
                 .on_key_down(on_key)
                 .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                     view.handle_dropped_paths(paths, window, cx);
@@ -6272,7 +4345,7 @@ impl Render for ReaderView {
                         .absolute()
                         .bottom_2()
                         .right_4()
-                        .text_size(px(11.0))
+                        .text_xs()
                         .text_color(palette.muted)
                         .child(format!("{progress:.0}%")),
                 )
@@ -6285,6 +4358,97 @@ impl Render for ReaderView {
                 .bg(bg)
                 .text_color(fg)
                 .track_focus(&self.focus_handle)
+                .key_context("ReaderView")
+                .on_action(cx.listener(|v, _: &BookInfo, window, cx| {
+                    if let Some(body) = v.book_info_body() {
+                        v.show_modal("Book info", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ShowXRay, window, cx| {
+                    v.open_xray_dialog(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ValidateBook, window, cx| {
+                    if let Some(body) = v.validation_body() {
+                        v.show_modal("Validation", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ShowCitations, window, cx| {
+                    if let Some(body) = v.citations_body() {
+                        v.show_modal("Citations (BibTeX, APA, MLA, Chicago)", body, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &OpenExport, window, cx| {
+                    v.open_export_dialog(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &OptimizeEpub, window, cx| {
+                    v.optimize_epub(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ExportNotes, window, cx| {
+                    v.export_annotations(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &CopySelection, window, cx| {
+                    v.copy_selection(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleRtl, _, cx| {
+                    v.toggle_rtl(cx);
+                }))
+                .on_action(cx.listener(|v, _: &OpenFile, window, cx| {
+                    if let Some(path) = pick_ebook_file() {
+                        v.open_file(path, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleFullscreen, window, cx| {
+                    v.toggle_fullscreen(window, cx);
+                }))
+                .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
+                    let options = window_options();
+                    cx.spawn(async move |_, cx| {
+                        let _ = cx
+                            .open_window(options, |window, cx| {
+                                let view = cx.new(|cx| ReaderView::new(window, cx));
+                                cx.new(|cx| Root::new(view, window, cx))
+                            })
+                            .await;
+                    })
+                    .detach();
+                }))
+                .on_action(cx.listener(|v, _: &ExportSync, window, cx| {
+                    v.export_sync_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ImportSync, window, cx| {
+                    v.import_sync_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ExportKoreader, window, cx| {
+                    v.export_koreader_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ImportKoreader, window, cx| {
+                    v.import_koreader_action(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ShowShortcuts, window, cx| {
+                    v.show_shortcuts_modal(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleFindBar, _, cx| {
+                    v.show_find_bar = !v.show_find_bar;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|v, _: &ToggleBookmark, window, cx| {
+                    v.toggle_bookmark(window, cx);
+                }))
+                .on_action(cx.listener(|v, _: &ToggleCommandPalette, _, cx| {
+                    if !v.show_library {
+                        v.command_palette_open = !v.command_palette_open;
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleZenMode, _, cx| {
+                    if !v.show_library {
+                        v.toggle_zen_mode(cx);
+                    }
+                }))
+                .on_action(cx.listener(|v, _: &ToggleSidebar, _, cx| {
+                    v.sidebar_open = !v.sidebar_open;
+                    cx.notify();
+                }))
                 .on_key_down(on_key)
                 .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                     view.handle_dropped_paths(paths, window, cx);
@@ -6295,16 +4459,8 @@ impl Render for ReaderView {
                 .child(bottom_bar)
         };
 
-        if let Some(pop) = floating_popover
-            && !self.zen_mode
-            && overlay.is_none()
-            && !self.command_palette_open
-        {
-            root = root.child(pop);
-        }
-
         // Floating selection action bar (anchored above selection when bounds are known)
-        let sel_preview = if overlay.is_none() && !self.command_palette_open {
+        let sel_preview = if !self.command_palette_open {
             Self::selected_text(window, cx)
         } else {
             String::new()
@@ -6324,15 +4480,18 @@ impl Render for ReaderView {
             for color_name in ["yellow", "green", "blue", "pink", "purple"] {
                 let c = color_name.to_string();
                 let selected = self.highlight_color == color_name;
+                let on_fsel = cx.listener(move |v, _, window, cx| {
+                    v.highlight_color = c.clone();
+                    v.highlight_selection(window, cx);
+                });
                 sel_bar = sel_bar.child(highlight_dot(
                     format!("fsel-{color_name}"),
                     color_name,
                     selected,
                     palette.fg,
-                    cx.listener(move |v, _, window, cx| {
-                        v.highlight_color = c.clone();
-                        v.highlight_selection(window, cx);
-                    }),
+                    on_fsel,
+                    window,
+                    cx,
                 ));
             }
             for &(style_id, style_lbl) in &[
@@ -6478,14 +4637,17 @@ impl Render for ReaderView {
                                                     .xsmall()
                                                     .ghost()
                                                     .label("Expand")
-                                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                                        v.footnote_popover = None;
-                                                        v.show_modal(
-                                                            &title_exp,
-                                                            body_exp.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |v, _, window, cx| {
+                                                            v.footnote_popover = None;
+                                                            v.show_modal(
+                                                                &title_exp,
+                                                                body_exp.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new("fn-pop-close")
@@ -6520,148 +4682,37 @@ impl Render for ReaderView {
                 .value()
                 .trim()
                 .to_ascii_lowercase();
-            let mut cp_items: Vec<AnyElement> = Vec::new();
-            let mut count = 0usize;
-
-            for (i, lm) in self.landmarks.iter().enumerate() {
-                if count >= 14 {
-                    break;
-                }
-                if cp_q.is_empty() || lm.label.to_ascii_lowercase().contains(&cp_q) {
-                    let idx = lm.section_index;
-                    cp_items.push(
-                        Button::new(format!("cp-lm-{i}"))
-                            .ghost()
-                            .label(format!("Landmark: {}", truncate(&lm.label, 48)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.command_palette_open = false;
-                                v.jump(idx, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                    count += 1;
-                }
-            }
-            for (i, item) in self.toc_items.iter().enumerate() {
-                if count >= 14 {
-                    break;
-                }
-                if cp_q.is_empty() || item.label.to_ascii_lowercase().contains(&cp_q) {
-                    let idx = item.section_index;
-                    cp_items.push(
-                        Button::new(format!("cp-toc-{i}"))
-                            .ghost()
-                            .label(format!("Chapter: {}", truncate(&item.label, 48)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.command_palette_open = false;
-                                v.active_toc_index = Some(i);
-                                v.jump(idx, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                    count += 1;
-                }
-            }
-            for t in [
-                "Light",
-                "Sepia",
-                "Dark",
-                "OLED Black",
-                "Nord",
-                "Solarized",
-                "Solarized Dark",
-                "E-Ink",
-            ] {
-                if count >= 14 {
-                    break;
-                }
-                if cp_q.is_empty() || format!("theme {t}").to_ascii_lowercase().contains(&cp_q) {
-                    let theme_name = t.to_string();
-                    cp_items.push(
-                        Button::new(format!("cp-th-{t}"))
-                            .ghost()
-                            .label(format!("Theme: {t}"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.command_palette_open = false;
-                                v.set_theme(&theme_name, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                    count += 1;
-                }
-            }
-            let actions: &[(&str, &str)] = &[
-                ("zen", "Action: Toggle Zen Mode"),
-                ("twopage", "Action: Toggle Two-Page Spread"),
-                ("tts", "Action: Toggle Read Aloud"),
-                ("info", "Action: Book Info & Analytics"),
-                ("citations", "Action: Academic Citations"),
-                ("validate", "Action: Validate EPUB"),
-                ("optimize", "Action: Optimize EPUB 3"),
-                ("export", "Action: Export Book…"),
-                ("library", "Action: Back to Library"),
-            ];
-            for &(act_id, act_label) in actions {
-                if count >= 14 {
-                    break;
-                }
-                if cp_q.is_empty() || act_label.to_ascii_lowercase().contains(&cp_q) {
-                    cp_items.push(
-                        Button::new(format!("cp-act-{act_id}"))
-                            .ghost()
-                            .label(act_label)
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.command_palette_open = false;
-                                match act_id {
-                                    "zen" => v.toggle_zen_mode(cx),
-                                    "twopage" => v.toggle_two_page(cx),
-                                    "tts" => v.toggle_tts(window, cx),
-                                    "info" => {
-                                        if let Some(body) = v.book_info_body() {
-                                            v.show_modal("Book Info", body, cx);
-                                        }
-                                    }
-                                    "citations" => {
-                                        if let Some(body) = v.citations_body() {
-                                            v.show_modal(
-                                                "Citations (BibTeX, APA, MLA, Chicago)",
-                                                body,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    "validate" => {
-                                        if let Some(body) = v.validation_body() {
-                                            v.show_modal("EPUB Validation", body, cx);
-                                        }
-                                    }
-                                    "optimize" => v.optimize_epub(window, cx),
-                                    "export" => {
-                                        v.export_modal = true;
-                                        cx.notify();
-                                    }
-                                    "library" => {
-                                        window.set_window_title("eParna");
-                                        v.go_library(cx);
-                                    }
-                                    _ => {}
-                                }
-                            }))
-                            .into_any_element(),
-                    );
-                    count += 1;
-                }
-            }
+            let entries = self.command_palette_entries(&cp_q);
+            let selected = self
+                .command_palette_selected
+                .min(entries.len().saturating_sub(1));
+            let cp_items: Vec<AnyElement> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx_row, (id, label, entry))| {
+                    let b = Button::new(id).label(label);
+                    let b = if idx_row == selected {
+                        b.outline()
+                    } else {
+                        b.ghost()
+                    };
+                    b.on_click(cx.listener(move |v, _, window, cx| {
+                        v.execute_cp_entry(entry.clone(), window, cx);
+                        v.focus_handle.focus(window, cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect();
 
             root = root.child(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000088))
+                    .bg(cx.theme().foreground.opacity(0.25))
                     .flex()
                     .items_start()
                     .justify_center()
-                    .pt(px(72.0))
+                    .pt(rems(4.5))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, _, _, cx| {
@@ -6671,8 +4722,8 @@ impl Render for ReaderView {
                     )
                     .child(
                         v_flex()
-                            .w(px(520.0))
-                            .max_h(px(460.0))
+                            .w(rems(32.5))
+                            .max_h(rems(28.75))
                             .gap_2()
                             .rounded_lg()
                             .bg(palette.bg)
@@ -6687,9 +4738,9 @@ impl Render for ReaderView {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Command Palette (Ctrl+K)"),
+                                            .child("Command palette (Ctrl+K)"),
                                     )
                                     .child(
                                         Button::new("cp-close")
@@ -6715,18 +4766,14 @@ impl Render for ReaderView {
             );
         }
 
-        if let Some(ov) = overlay {
-            root = root.child(ov);
-        }
-
         if let Some(busy) = &self.busy_message {
             root = root.child(
                 h_flex()
                     .gap_2()
                     .items_center()
                     .absolute()
-                    .bottom(px(48.0))
-                    .right(px(16.0))
+                    .bottom(rems(3.0))
+                    .right(rems(1.0))
                     .px_3()
                     .py_2()
                     .rounded_md()
@@ -6770,12 +4817,25 @@ fn run_app() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-o", OpenFile, Some("ReaderView")),
+                KeyBinding::new("ctrl-f", ToggleFindBar, Some("ReaderView")),
+                KeyBinding::new("ctrl-b", ToggleBookmark, Some("ReaderView")),
+                KeyBinding::new("ctrl-c", CopySelection, Some("ReaderView")),
+                KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("ReaderView")),
+                KeyBinding::new("ctrl-\\", ToggleSidebar, Some("ReaderView")),
+                KeyBinding::new("f11", ToggleFullscreen, Some("ReaderView")),
+                KeyBinding::new("f1", ShowShortcuts, Some("ReaderView")),
+                KeyBinding::new("r", ToggleRtl, Some("ReaderView")),
+                KeyBinding::new("z", ToggleZenMode, Some("ReaderView")),
+            ]);
             let options = window_options();
             cx.spawn(async move |cx| {
                 cx.open_window(options, |window, cx| {
                     let view = cx.new(|cx| ReaderView::new(window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 })
+                .await
                 .expect("open window");
             })
             .detach();

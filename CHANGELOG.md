@@ -6,6 +6,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-12
+
+### Added
+- **Renderer CSS & Virtualization (`src/css_cascade.rs`, `src/renderer.rs`)**:
+  - Added `@media` rule unwrapping for non-print media (`screen` / `all`) while skipping `@media print` and other at-rules.
+  - Added `::before` and `::after` `content` pseudo-element rendering (`PseudoKind`, `matching_pseudo_content`, `decode_css_content` with CSS Unicode hex escape decoding) inside `DomWalker::collect_inline_into_flow`.
+  - Added `VirtualHeightsCache` on `PreparedDom::render_virtualized` to cache per-`column_px` measured node heights across `> 80`-block chapters.
+- **Modularized UI & Dialogs (`src/library_view.rs`, `src/sidebar.rs`, `src/dialogs.rs`)**:
+  - Extracted `ReaderView::render_library` into `src/library_view.rs`, `ReaderView::render_sidebar` into `src/sidebar.rs`, and modal/dialog builders into `src/dialogs.rs`.
+
+### Changed & Improved
+- Upgraded `ebook-rs` to `0.21.2` and refreshed 27 dependencies in `Cargo.lock`.
+- Audited and aligned `ebook-rs 0.21.2` API usage, embedded font loading, `gpui-kit` UI patterns, and custom HTML renderer behavior; removed unused `src/stardict.rs`.
+
 ## [0.10.0] - 2026-12-05
 
 ### Added

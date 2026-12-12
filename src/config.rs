@@ -1,6 +1,27 @@
 use crate::models::PersistedState;
 use std::path::PathBuf;
 
+/// Return the path to the persisted full-text [`ebook_rs::LibraryIndex`].
+pub fn library_index_path() -> PathBuf {
+    state_dir().join("library_index.json.gz")
+}
+
+/// Load the persisted [`ebook_rs::LibraryIndex`] from disk, or return an empty index.
+pub fn load_library_index() -> ebook_rs::LibraryIndex {
+    let path = library_index_path();
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| ebook_rs::LibraryIndex::from_bytes(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the [`ebook_rs::LibraryIndex`] to disk using gzip compression.
+pub fn save_library_index(index: &ebook_rs::LibraryIndex) {
+    if let Ok(bytes) = index.to_bytes() {
+        let _ = std::fs::write(library_index_path(), bytes);
+    }
+}
+
 /// Return the base configuration directory for the application, adhering to
 /// OS conventions (Windows AppData, Linux XDG, macOS Application Support).
 pub fn state_dir() -> PathBuf {

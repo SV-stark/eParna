@@ -1,7 +1,9 @@
 use crate::library::truncate;
 use base64::Engine as _;
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::{Icon, IconName, Sizable, progress::Progress, tag::Tag, text::TextView};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable, progress::Progress, tag::Tag, text::TextView,
+};
 use gpui_kit::*;
 
 #[derive(Clone, Copy)]
@@ -41,12 +43,22 @@ pub fn highlight_dot(
     selected: bool,
     ring_color: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
+    let focus_handle = window
+        .use_keyed_state(SharedString::from(format!("hd:{id}")), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        })
+        .read(cx)
+        .clone();
+    let is_focused = focus_handle.is_focused(window);
     let swatch = highlight_swatch_color(color);
     let mut outer = div()
         .id(id)
-        .w(px(22.0))
-        .h(px(22.0))
+        .track_focus(&focus_handle)
+        .w(rems(1.375))
+        .h(rems(1.375))
         .rounded_full()
         .flex()
         .items_center()
@@ -54,14 +66,23 @@ pub fn highlight_dot(
         .border_2()
         .border_color(if selected {
             ring_color
+        } else if is_focused {
+            cx.theme().ring
         } else {
-            rgba(0x00000000).into()
+            gpui_kit::transparent_black()
         })
         .on_click(on_click);
-    outer = outer.child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(swatch));
+    outer = outer.child(
+        div()
+            .w(rems(0.875))
+            .h(rems(0.875))
+            .rounded_full()
+            .bg(swatch),
+    );
     outer.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn theme_swatch(
     id: String,
     short_label: &str,
@@ -69,10 +90,20 @@ pub fn theme_swatch(
     selected: bool,
     accent_border: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
+    let focus_handle = window
+        .use_keyed_state(SharedString::from(format!("ts:{id}")), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        })
+        .read(cx)
+        .clone();
+    let is_focused = focus_handle.is_focused(window);
     v_flex()
         .id(id)
-        .w(px(98.0))
+        .track_focus(&focus_handle)
+        .w(rems(6.125))
         .px_2()
         .py_1p5()
         .gap_1()
@@ -83,6 +114,8 @@ pub fn theme_swatch(
         .border_2()
         .border_color(if selected {
             accent_border
+        } else if is_focused {
+            cx.theme().ring
         } else {
             swatch_palette.border
         })
@@ -99,26 +132,26 @@ pub fn theme_swatch(
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(div().w(px(12.0)))
+                .child(div().w(rems(0.75)))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Aa"),
                 )
                 .child(if selected {
-                    div().w(px(12.0)).flex().justify_end().child(
+                    div().w(rems(0.75)).flex().justify_end().child(
                         Icon::new(IconName::Check)
                             .xsmall()
                             .text_color(accent_border),
                     )
                 } else {
-                    div().w(px(12.0))
+                    div().w(rems(0.75))
                 }),
         )
         .child(
             div()
-                .text_size(px(10.0))
+                .text_xs()
                 .text_color(swatch_palette.muted)
                 .child(short_label.to_string()),
         )
@@ -369,7 +402,7 @@ pub fn grid_tile(
         pct,
     } = meta;
     v_flex()
-        .w(px(176.0))
+        .w(rems(11.0))
         .gap_2()
         .p_2p5()
         .rounded_lg()
@@ -439,7 +472,7 @@ pub fn wide_tile(
         pct,
     } = meta;
     h_flex()
-        .w(px(360.0))
+        .w(rems(22.5))
         .gap_3()
         .p_3()
         .rounded_lg()
@@ -518,7 +551,7 @@ pub fn setting_row(label: &str, value: String, minus: AnyElement, plus: AnyEleme
                 .child(minus)
                 .child(
                     div()
-                        .w(px(64.0))
+                        .w(rems(4.0))
                         .text_xs()
                         .text_align(TextAlign::Center)
                         .child(value),
@@ -526,4 +559,28 @@ pub fn setting_row(label: &str, value: String, minus: AnyElement, plus: AnyEleme
                 .child(plus),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn test_theme_helpers_and_custom_hex() {
+        assert!(is_dark_theme("Dark"));
+        assert!(is_dark_theme("OLED Black"));
+        assert!(!is_dark_theme("Light"));
+        assert!(!is_dark_theme("Sepia"));
+
+        assert!(parse_hex_color("#1e1e1e").is_some());
+        assert!(parse_hex_color("abcdef").is_some());
+        assert!(parse_hex_color("bad").is_none());
+
+        let custom = theme_palette_for("Custom", "#112233", "#eeeeee");
+        assert_ne!(custom.bg, custom.fg);
+
+        let yellow = highlight_swatch_color("yellow");
+        let green = highlight_swatch_color("green");
+        assert_ne!(yellow, green);
+    }
 }

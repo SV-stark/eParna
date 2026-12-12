@@ -58,13 +58,12 @@ pub fn mime_ext(mime: &str) -> &'static str {
 
 /// Open a book from a path, using zero-copy memory mapping for files > 16 MiB.
 pub fn open_book_path(path: &Path) -> Result<ebook_rs::Book, ebook_rs::EbookError> {
-    if path.is_file()
-        && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 16 * 1024 * 1024
-        && let Ok(book) = ebook_rs::Book::from_mmap(path)
-    {
+    let use_mmap =
+        path.is_file() && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 16 * 1024 * 1024;
+    if use_mmap && let Ok(book) = ebook_rs::Book::options().mmap(true).open_file(path) {
         return Ok(book);
     }
-    ebook_rs::Book::from_file(path)
+    ebook_rs::Book::options().open_file(path)
 }
 
 pub fn cache_cover_to_disk(book: &ebook_rs::Book, path: &str) -> String {
@@ -82,10 +81,31 @@ pub fn cache_cover_to_disk(book: &ebook_rs::Book, path: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn scan_folder_books(
+/// Index `book` at `path` into `index` if missing or modified on disk.
+pub fn index_book_into(index: &mut ebook_rs::LibraryIndex, path: &Path, book: &ebook_rs::Book) {
+    let key = path.to_string_lossy().replace('\\', "/");
+    let meta = std::fs::metadata(path).ok();
+    let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified_unix_ms = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Some(existing) = index.get(&key)
+        && existing.file_size == file_size
+        && existing.modified_unix_ms == modified_unix_ms
+    {
+        return;
+    }
+    let path_str = path.to_string_lossy().to_string();
+    index.index_book(key, path_str, book, file_size, modified_unix_ms);
+}
+
+pub fn scan_folder_with_index(
     folder: PathBuf,
     existing_paths: HashSet<String>,
     mut existing_hashes: HashSet<String>,
+    index: &mut ebook_rs::LibraryIndex,
 ) -> Vec<RecentBook> {
     let mut found = Vec::new();
     let mut stack = vec![folder];
@@ -125,11 +145,15 @@ pub fn scan_folder_books(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
         let book_res = if file_size > 32 * 1024 * 1024 && is_epub {
-            ebook_rs::Book::from_file_lazy(&p).or_else(|_| open_book_path(&p))
+            ebook_rs::Book::options()
+                .lazy(true)
+                .open_file(&p)
+                .or_else(|_| open_book_path(&p))
         } else {
             open_book_path(&p)
         };
         if let Ok(book) = book_res {
+            index_book_into(index, &p, &book);
             let content_hash = if file_size <= 32 * 1024 * 1024 {
                 book.fingerprint().content_hash
             } else {

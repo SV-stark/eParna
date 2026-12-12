@@ -288,16 +288,6 @@ pub enum Panel {
     #[default]
     None,
     Typography,
-    Actions,
-}
-
-/// A simple text or image modal rendered by hand.
-pub struct Modal {
-    pub title: String,
-    pub body: String,
-    /// Optional image (data: URI) to render in the modal body, e.g. for an
-    /// image lightbox. When set, `body` is ignored.
-    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

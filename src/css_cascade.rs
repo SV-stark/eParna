@@ -1,10 +1,11 @@
 use ebook_rs::DomNode;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElemSnap {
     pub tag: String,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    pub attrs: Vec<(String, String)>,
 }
 
 impl ElemSnap {
@@ -27,10 +28,22 @@ impl ElemSnap {
                     .collect()
             })
             .unwrap_or_default();
+        let attrs_list = attrs
+            .iter()
+            .filter_map(|(k, v)| {
+                let kl = k.borrow().to_ascii_lowercase();
+                if kl == "id" || kl == "class" || kl == "style" {
+                    None
+                } else {
+                    Some((kl, v.as_ref().to_string()))
+                }
+            })
+            .collect();
         Self {
             tag: tag.to_ascii_lowercase(),
             id,
             classes,
+            attrs: attrs_list,
         }
     }
 }
@@ -47,6 +60,7 @@ struct SimpleSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
     first_child: bool,
 }
 
@@ -61,7 +75,28 @@ impl SimpleSelector {
             sel.first_child = true;
             s = stripped;
         }
-        if s.is_empty() && sel.first_child {
+        // Extract `[attr]` or `[attr="val"]` attribute selectors
+        let mut base = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(open) = rest.find('[') {
+            base.push_str(&rest[..open]);
+            let after_open = &rest[open + 1..];
+            let close = after_open.find(']')?;
+            let inside = after_open[..close].trim();
+            if let Some((ak, av)) = inside.split_once('=') {
+                let ak = ak.trim().trim_end_matches(['~', '|', '^', '$', '*']).trim();
+                let av = av.trim().trim_matches(['"', '\'']).to_string();
+                if !ak.is_empty() {
+                    sel.attrs.push((ak.to_ascii_lowercase(), Some(av)));
+                }
+            } else if !inside.is_empty() {
+                sel.attrs.push((inside.to_ascii_lowercase(), None));
+            }
+            rest = &after_open[close + 1..];
+        }
+        base.push_str(rest);
+        let s = base.trim();
+        if s.is_empty() && (sel.first_child || !sel.attrs.is_empty()) {
             return Some(sel);
         }
         // Ignore unsupported pseudo-classes / pseudo-elements safely
@@ -95,7 +130,12 @@ impl SimpleSelector {
             }
         }
         flush(&mut sel, kind, &s[token_start..]);
-        if sel.tag.is_none() && sel.id.is_none() && sel.classes.is_empty() && !sel.first_child {
+        if sel.tag.is_none()
+            && sel.id.is_none()
+            && sel.classes.is_empty()
+            && sel.attrs.is_empty()
+            && !sel.first_child
+        {
             None
         } else {
             Some(sel)
@@ -121,24 +161,116 @@ impl SimpleSelector {
                 return false;
             }
         }
+        for (ak, av) in &self.attrs {
+            let Some((_, actual)) = elem.attrs.iter().find(|(k, _)| k == ak) else {
+                return false;
+            };
+            if let Some(expected) = av
+                && actual != expected
+            {
+                return false;
+            }
+        }
         true
     }
 
     fn specificity(&self) -> (u32, u32, u32) {
         let ids = if self.id.is_some() { 1 } else { 0 };
-        let classes = self.classes.len() as u32 + if self.first_child { 1 } else { 0 };
+        let classes = self.classes.len() as u32
+            + self.attrs.len() as u32
+            + if self.first_child { 1 } else { 0 };
         let tags = if self.tag.is_some() { 1 } else { 0 };
         (ids, classes, tags)
     }
+}
+
+fn parse_css_declarations(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|decl| {
+            let decl = decl.trim();
+            let (k, v) = decl.split_once(':')?;
+            let prop = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_end_matches("!important").trim();
+            if prop.is_empty() || val.is_empty() {
+                None
+            } else {
+                Some((prop, val.to_string()))
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PseudoKind {
+    Before,
+    After,
 }
 
 #[derive(Clone, Debug)]
 struct CssRule {
     /// Chain of `(combinator_from_prev, simple_selector)` where index 0's combinator is unused.
     chain: Vec<(Combinator, SimpleSelector)>,
+    pseudo: Option<PseudoKind>,
     specificity: (u32, u32, u32),
     order: usize,
-    declarations: String,
+    declarations: Vec<(String, String)>,
+}
+
+fn strip_pseudo_suffix(raw: &str) -> (&str, Option<PseudoKind>) {
+    let trimmed = raw.trim();
+    for (suffix, kind) in [
+        ("::before", PseudoKind::Before),
+        (":before", PseudoKind::Before),
+        ("::after", PseudoKind::After),
+        (":after", PseudoKind::After),
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return (prefix.trim(), Some(kind));
+        }
+    }
+    (trimmed, None)
+}
+
+fn decode_css_content(val: &str) -> Option<String> {
+    let t = val.trim();
+    if matches!(t.to_ascii_lowercase().as_str(), "none" | "normal" | "") {
+        return None;
+    }
+    let unquoted = if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        &t[1..t.len() - 1]
+    } else {
+        return None;
+    };
+    let mut out = String::with_capacity(unquoted.len());
+    let mut chars = unquoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(|ch| ch.is_ascii_hexdigit()) {
+            if let Some(h) = chars.next() {
+                hex.push(h);
+            }
+        }
+        if !hex.is_empty() {
+            // CSS consumes one optional trailing whitespace char after a hex escape.
+            if chars.peek().is_some_and(|ch| matches!(ch, ' ' | '\t')) {
+                chars.next();
+            }
+            if let Ok(cp) = u32::from_str_radix(&hex, 16)
+                && let Some(decoded) = char::from_u32(cp)
+            {
+                out.push(decoded);
+            }
+        } else if let Some(esc) = chars.next() {
+            out.push(esc);
+        }
+    }
+    Some(out)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -150,9 +282,14 @@ impl CssRuleSet {
     pub fn parse(css: &str) -> Self {
         let stripped = strip_css_comments(css);
         let mut rules = Vec::new();
+        let mut order = 0usize;
+        Self::parse_into(&stripped, &mut rules, &mut order);
+        Self { rules }
+    }
+
+    fn parse_into(stripped: &str, rules: &mut Vec<CssRule>, order: &mut usize) {
         let mut idx = 0usize;
         let bytes = stripped.as_bytes();
-        let mut order = 0usize;
 
         while idx < bytes.len() {
             while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
@@ -162,7 +299,6 @@ impl CssRuleSet {
                 break;
             }
             if bytes[idx] == b'@' {
-                // Skip @rules (@media, @font-face, @import, @page, etc.) cleanly
                 let Some(rel_semi_or_brace) = stripped[idx..].find([';', '{']) else {
                     break;
                 };
@@ -170,7 +306,16 @@ impl CssRuleSet {
                 if ch == b';' {
                     idx += rel_semi_or_brace + 1;
                 } else {
-                    idx = skip_balanced_braces(&stripped, idx + rel_semi_or_brace);
+                    let prelude = stripped[idx..idx + rel_semi_or_brace]
+                        .trim()
+                        .to_ascii_lowercase();
+                    let body_start = idx + rel_semi_or_brace + 1;
+                    let body_end = skip_balanced_braces(stripped, idx + rel_semi_or_brace);
+                    if prelude.starts_with("@media") && !prelude.contains("print") {
+                        let inner = &stripped[body_start..body_end.saturating_sub(1)];
+                        Self::parse_into(inner, rules, order);
+                    }
+                    idx = body_end;
                 }
                 continue;
             }
@@ -179,15 +324,20 @@ impl CssRuleSet {
             };
             let selector_group = stripped[idx..idx + brace_rel].trim();
             let body_start = idx + brace_rel + 1;
-            let body_end = find_matching_brace(&stripped, idx + brace_rel);
+            let body_end = find_matching_brace(stripped, idx + brace_rel);
             let declarations = stripped[body_start..body_end.saturating_sub(1)].trim();
             idx = body_end;
 
             if selector_group.is_empty() || declarations.is_empty() {
                 continue;
             }
+            let parsed_decls = parse_css_declarations(declarations);
+            if parsed_decls.is_empty() {
+                continue;
+            }
             for raw_sel in selector_group.split(',') {
-                if let Some(chain) = parse_selector_chain(raw_sel) {
+                let (base_sel, pseudo) = strip_pseudo_suffix(raw_sel);
+                if let Some(chain) = parse_selector_chain(base_sel) {
                     let mut spec = (0u32, 0u32, 0u32);
                     for (_, part) in &chain {
                         let s = part.specificity();
@@ -197,17 +347,93 @@ impl CssRuleSet {
                     }
                     rules.push(CssRule {
                         chain,
+                        pseudo,
                         specificity: spec,
-                        order,
-                        declarations: declarations.to_string(),
+                        order: *order,
+                        declarations: parsed_decls.clone(),
                     });
-                    order += 1;
+                    *order += 1;
                 }
             }
         }
-        Self { rules }
     }
 
+    pub fn matching_declaration_pairs(
+        &self,
+        ancestors: &[ElemSnap],
+        prev_sibling: Option<&ElemSnap>,
+        current: &ElemSnap,
+        is_first_child: bool,
+    ) -> Vec<(&str, &str)> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+        type MatchedRule<'a> = ((u32, u32, u32), usize, &'a [(String, String)]);
+        let mut matched: Vec<MatchedRule<'_>> = Vec::new();
+        for rule in &self.rules {
+            if rule.pseudo.is_none()
+                && rule_matches(
+                    &rule.chain,
+                    ancestors,
+                    prev_sibling,
+                    current,
+                    is_first_child,
+                )
+            {
+                matched.push((rule.specificity, rule.order, rule.declarations.as_slice()));
+            }
+        }
+        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        let mut out = Vec::new();
+        for (_, _, decls) in matched {
+            for (k, v) in decls {
+                out.push((k.as_str(), v.as_str()));
+            }
+        }
+        out
+    }
+
+    pub fn matching_pseudo_content(
+        &self,
+        ancestors: &[ElemSnap],
+        prev_sibling: Option<&ElemSnap>,
+        current: &ElemSnap,
+        is_first_child: bool,
+        is_after: bool,
+    ) -> Option<String> {
+        let target = if is_after {
+            PseudoKind::After
+        } else {
+            PseudoKind::Before
+        };
+        type MatchedRule<'a> = ((u32, u32, u32), usize, &'a [(String, String)]);
+        let mut matched: Vec<MatchedRule<'_>> = Vec::new();
+        for rule in &self.rules {
+            if rule.pseudo == Some(target)
+                && rule_matches(
+                    &rule.chain,
+                    ancestors,
+                    prev_sibling,
+                    current,
+                    is_first_child,
+                )
+            {
+                matched.push((rule.specificity, rule.order, rule.declarations.as_slice()));
+            }
+        }
+        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        let mut content: Option<String> = None;
+        for (_, _, decls) in matched {
+            for (k, v) in decls {
+                if k == "content" {
+                    content = decode_css_content(v);
+                }
+            }
+        }
+        content
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn matching_declarations(
         &self,
         ancestors: &[ElemSnap],
@@ -215,28 +441,16 @@ impl CssRuleSet {
         current: &ElemSnap,
         is_first_child: bool,
     ) -> String {
-        if self.rules.is_empty() {
-            return String::new();
-        }
-        let mut matched: Vec<((u32, u32, u32), usize, &str)> = Vec::new();
-        for rule in &self.rules {
-            if rule_matches(
-                &rule.chain,
-                ancestors,
-                prev_sibling,
-                current,
-                is_first_child,
-            ) {
-                matched.push((rule.specificity, rule.order, rule.declarations.as_str()));
-            }
-        }
-        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        let pairs =
+            self.matching_declaration_pairs(ancestors, prev_sibling, current, is_first_child);
         let mut out = String::new();
-        for (_, _, decl) in matched {
-            if !out.is_empty() && !out.ends_with(';') {
+        for (k, v) in pairs {
+            if !out.is_empty() {
                 out.push(';');
             }
-            out.push_str(decl);
+            out.push_str(k);
+            out.push(':');
+            out.push_str(v);
         }
         out
     }
@@ -587,33 +801,37 @@ mod tests {
              p + p { text-indent: 1.5em; }
              section > h1 { font-size: 24px; }
              .lead:first-child { font-weight: bold; }
-             #hero { color: #222222; }",
+             p[data-role=\"note\"] { font-style: italic; }
+             #hero { color: #222222; }
+             @media screen { q { font-style: italic; } }
+             @media print { h1 { color: #ff0000; } }
+             q::before { content: \"\\201C\"; }
+             q::after { content: \"\\201D\"; }",
         );
         let section = ElemSnap {
             tag: "section".into(),
-            id: None,
-            classes: vec![],
+            ..Default::default()
         };
         let p_first = ElemSnap {
             tag: "p".into(),
             id: Some("hero".into()),
             classes: vec!["lead".into()],
+            attrs: vec![("data-role".into(), "note".into())],
         };
         let p_second = ElemSnap {
             tag: "p".into(),
-            id: None,
-            classes: vec![],
+            ..Default::default()
         };
         let h1 = ElemSnap {
             tag: "h1".into(),
-            id: None,
-            classes: vec![],
+            ..Default::default()
         };
 
-        let decl_first =
-            rules.matching_declarations(std::slice::from_ref(&section), None, &p_first, true);
-        assert!(decl_first.contains("font-weight: bold"));
-        assert!(decl_first.contains("color: #222222"));
+        let pairs =
+            rules.matching_declaration_pairs(std::slice::from_ref(&section), None, &p_first, true);
+        assert!(pairs.contains(&("font-weight", "bold")));
+        assert!(pairs.contains(&("font-style", "italic")));
+        assert!(pairs.contains(&("color", "#222222")));
 
         let decl_second = rules.matching_declarations(
             std::slice::from_ref(&section),
@@ -621,10 +839,30 @@ mod tests {
             &p_second,
             false,
         );
-        assert!(decl_second.contains("text-indent: 1.5em"));
+        assert!(decl_second.contains("text-indent:1.5em"));
 
-        let decl_h1 = rules.matching_declarations(&[section], None, &h1, true);
-        assert!(decl_h1.contains("font-size: 24px"));
+        let decl_h1 = rules.matching_declarations(std::slice::from_ref(&section), None, &h1, true);
+        assert!(decl_h1.contains("font-size:24px"));
+        assert!(!decl_h1.contains("#ff0000"));
+
+        let q = ElemSnap {
+            tag: "q".into(),
+            ..Default::default()
+        };
+        let decl_q = rules.matching_declarations(&[section], None, &q, true);
+        assert!(decl_q.contains("font-style:italic"));
+        assert_eq!(
+            rules
+                .matching_pseudo_content(&[], None, &q, true, false)
+                .as_deref(),
+            Some("\u{201C}")
+        );
+        assert_eq!(
+            rules
+                .matching_pseudo_content(&[], None, &q, true, true)
+                .as_deref(),
+            Some("\u{201D}")
+        );
     }
 
     #[test]

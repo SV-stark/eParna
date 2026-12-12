@@ -23,6 +23,7 @@ pub fn sanitize_filename(title: &str) -> String {
 
 /// Export `book` to the format implied by `path`'s extension using `ebook-rs` 0.21.0
 /// multi-format codecs, WebPub manifest (`.webpub.json`), or RAG chunks JSON for `.json`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn export_book_bytes(
     book: &ebook_rs::Book,
     path: &Path,
@@ -30,8 +31,23 @@ pub fn export_book_bytes(
     export_book_bytes_with_options(book, path, &ebook_rs::ConversionOptions::default())
 }
 
+/// Build default [`ebook_rs::ConversionOptions`] for UI book exports.
+pub fn default_export_options() -> ebook_rs::ConversionOptions {
+    ebook_rs::ConversionOptions::new().with_optimize_epub(true)
+}
+
+/// Build default [`ebook_rs::TransformPipeline`] for UI book exports.
+pub fn default_export_pipeline() -> ebook_rs::TransformPipeline {
+    let mut pipeline = ebook_rs::TransformPipeline::new();
+    pipeline.add(ebook_rs::SanitizeTransform::default());
+    pipeline.add(ebook_rs::SmartTypographyTransform);
+    pipeline.add(ebook_rs::StripEmptyParagraphsTransform);
+    pipeline
+}
+
 /// Export `book` to the format implied by `path`'s extension with custom
 /// [`ebook_rs::ConversionOptions`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn export_book_bytes_with_options(
     book: &ebook_rs::Book,
     path: &Path,
@@ -289,6 +305,77 @@ pub fn merge_sync_state(state: &mut PersistedState, remote: &ebook_rs::SyncState
         }
     }
     updated
+}
+
+/// Build a [`ebook_rs::KoreaderProgress`] payload for the book at `path`.
+pub fn export_koreader_progress(
+    state: &PersistedState,
+    path: &str,
+    device_name: &str,
+) -> Option<ebook_rs::KoreaderProgress> {
+    let r = state.recent.iter().find(|r| r.path == path)?;
+    let book_id = if !r.content_hash.is_empty() {
+        r.content_hash.clone()
+    } else {
+        r.path.clone()
+    };
+    let progression = if r.total > 0 {
+        ((r.section + 1) as f64 / r.total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cfi = if !r.cfi.is_empty() {
+        r.cfi.clone()
+    } else {
+        ebook_rs::Cfi::from_spine_index(r.section, None, 0).to_string()
+    };
+    let pos = ebook_rs::ReadingPosition {
+        book_id,
+        spine_index: r.section,
+        char_offset: 0,
+        cfi,
+        progression,
+        updated_at_ms: r.opened.parse::<u64>().unwrap_or(0).saturating_mul(1000),
+        device_id: device_name.to_string(),
+    };
+    Some(ebook_rs::KoreaderProgress::from_position(&pos, device_name))
+}
+
+/// Import a [`ebook_rs::KoreaderProgress`] payload into `state`, returning `true` if a matching book was updated.
+pub fn import_koreader_progress(
+    state: &mut PersistedState,
+    kr: &ebook_rs::KoreaderProgress,
+) -> bool {
+    let pos = ebook_rs::ReadingPosition::from_koreader(kr);
+    let mut remote = ebook_rs::SyncState::new();
+    remote.set_position(pos);
+    merge_sync_state(state, &remote) > 0
+}
+
+/// Convert an [`Annotation`] to an [`ebook_rs::Cfi`] range or point.
+pub fn annotation_to_cfi(a: &Annotation) -> ebook_rs::Cfi {
+    let (start_char, end_char) = a.char_range.unwrap_or((0, 0));
+    if end_char > start_char {
+        ebook_rs::Cfi::from_spine_range(a.section, None, start_char, end_char)
+    } else {
+        ebook_rs::Cfi::from_spine_index(a.section, None, start_char)
+    }
+}
+
+/// Sort annotations in reading order using [`ebook_rs::Cfi::compare_paths`].
+pub fn sort_annotations_by_cfi(annotations: &mut [Annotation]) {
+    annotations.sort_by(|a, b| {
+        let cfi_a = annotation_to_cfi(a);
+        let cfi_b = annotation_to_cfi(b);
+        ebook_rs::Cfi::compare_paths(&cfi_a.path, &cfi_b.path)
+            .then_with(|| a.created.cmp(&b.created))
+    });
+}
+
+/// Check whether two annotations overlap in reading position via [`ebook_rs::Cfi::overlaps`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn annotations_overlap(a: &Annotation, b: &Annotation) -> bool {
+    annotation_to_cfi(a).overlaps(&annotation_to_cfi(b))
 }
 
 /// Run the lossless EPUB 3 optimizer on a clone of `book` and return the
@@ -809,5 +896,71 @@ mod tests {
         assert_eq!(updated, 1);
         assert_eq!(state.recent[0].section, 5);
         assert_eq!(state.recent[0].cfi, "epubcfi(/6/12!/4/2/1:0)");
+    }
+
+    #[test]
+    fn test_koreader_progress_and_cfi_sorting() {
+        let mut state = PersistedState::default();
+        state.recent.push(RecentBook {
+            path: "/books/novel.epub".into(),
+            title: "Novel".into(),
+            section: 2,
+            opened: "150".into(),
+            content_hash: "hash-ko".into(),
+            total: 10,
+            ..Default::default()
+        });
+
+        let kr = export_koreader_progress(&state, "/books/novel.epub", "eParna")
+            .expect("koreader progress");
+        assert_eq!(kr.document, "hash-ko");
+        assert_eq!(kr.timestamp, 150);
+
+        let remote_kr = ebook_rs::KoreaderProgress {
+            document: "hash-ko".into(),
+            progress: ebook_rs::Cfi::from_spine_index(6, None, 0).to_string(),
+            percentage: 0.7,
+            device: "kobo".into(),
+            timestamp: 300,
+        };
+        assert!(import_koreader_progress(&mut state, &remote_kr));
+        assert_eq!(state.recent[0].section, 6);
+
+        let a1 = Annotation {
+            section: 3,
+            char_range: Some((10, 20)),
+            created: "1".into(),
+            ..Default::default()
+        };
+        let a2 = Annotation {
+            section: 1,
+            char_range: Some((5, 15)),
+            created: "2".into(),
+            ..Default::default()
+        };
+        let a3 = Annotation {
+            section: 3,
+            char_range: Some((15, 25)),
+            created: "3".into(),
+            ..Default::default()
+        };
+        assert!(annotations_overlap(&a1, &a3));
+        assert!(!annotations_overlap(&a1, &a2));
+
+        let mut list = vec![a1, a2, a3];
+        sort_annotations_by_cfi(&mut list);
+        assert_eq!(list[0].section, 1);
+        assert_eq!(list[1].char_range, Some((10, 20)));
+
+        let epub = ebook_rs::sample_builder::generate_sample_epub().expect("sample epub");
+        let book = ebook_rs::Book::from_bytes(&epub).expect("parse sample epub");
+        let exported = export_book_bytes_with_pipeline(
+            &book,
+            Path::new("out.epub"),
+            &default_export_options(),
+            &default_export_pipeline(),
+        )
+        .expect("pipeline export");
+        assert!(!exported.is_empty());
     }
 }
