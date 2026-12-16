@@ -1,13 +1,13 @@
 [package]
 name = "eparna"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 # Minimum supported Rust version. Edition 2024 requires Rust 1.85 or newer,
 # ebook-rs 0.19.0 requires Rust 1.88, and the locked dependency graph
-# (e.g. rfd 0.18, hayro-jbig2 0.3.1, oo7 0.6) requires Rust 1.92; declaring
+# (e.g. rfd 0.18, hayro-jbig2 0.3.1, oo7 0.7) requires Rust 1.95; declaring
 # it explicitly makes cargo enforce the floor and keeps dependabot, cargo-deny
 # and the CI toolchain honest about it.
-rust-version = "1.92"
+rust-version = "1.95"
 description = "A fast, lightweight, cross-platform ebook reader written in pure Rust"
 authors = ["SV-stark"]
 license = "MIT"
@@ -44,8 +44,18 @@ icon = [
     "assets/icons/512x512.png",
 ]
 
+[features]
+inspector = ["gpui-kit/inspector"]
+profiler = ["gpui-kit/profiler"]
+
 [dependencies]
-gpui-kit = { version = "0.13.0", features = ["gpui-fast"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = [
+    "gpui-fast",
+    "component",
+    "assets",
+    "x11",
+    "web-threads",
+] }
 ebook-rs = { version = "0.21.2", default-features = false, features = [
     "serde",
     "opds",
@@ -54,15 +64,25 @@ ebook-rs = { version = "0.21.2", default-features = false, features = [
     "mmap",
 ] }
 base64 = "0.23"
+directories = "6.0.0"
 flate2 = "1"
+hyphenation = { version = "0.8.4", features = ["embed_all"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+single-instance = "0.3.3"
+syntect = "5.3.0"
 tts = "0.26"
 ureq = "3"
 
 [build-dependencies]
 embed-resource = "3.0"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = [
+    "gpui-fast",
+    "test-support",
+] }
 
 [profile.release]
 opt-level = 3

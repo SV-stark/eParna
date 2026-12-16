@@ -25,32 +25,10 @@ pub fn save_library_index(index: &ebook_rs::LibraryIndex) {
 /// Return the base configuration directory for the application, adhering to
 /// OS conventions (Windows AppData, Linux XDG, macOS Application Support).
 pub fn state_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("eParna");
+    if let Some(base) = directories::BaseDirs::new() {
+        let dir = base.config_dir().join("eParna");
         let _ = std::fs::create_dir_all(&dir);
         return dir;
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        #[cfg(target_os = "macos")]
-        {
-            let dir = PathBuf::from(&home)
-                .join("Library")
-                .join("Application Support")
-                .join("eParna");
-            let _ = std::fs::create_dir_all(&dir);
-            return dir;
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let config_base = std::env::var("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(&home).join(".config"));
-            let dir = config_base.join("eParna");
-            let _ = std::fs::create_dir_all(&dir);
-            return dir;
-        }
     }
 
     PathBuf::from(".")
@@ -58,33 +36,10 @@ pub fn state_dir() -> PathBuf {
 
 /// Return the directory used to cache book cover thumbnails.
 pub fn covers_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("eParna").join("covers");
+    if let Some(base) = directories::BaseDirs::new() {
+        let dir = base.cache_dir().join("eParna").join("covers");
         let _ = std::fs::create_dir_all(&dir);
         return dir;
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        #[cfg(target_os = "macos")]
-        {
-            let dir = PathBuf::from(&home)
-                .join("Library")
-                .join("Caches")
-                .join("eParna")
-                .join("covers");
-            let _ = std::fs::create_dir_all(&dir);
-            return dir;
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let cache_base = std::env::var("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(&home).join(".cache"));
-            let dir = cache_base.join("eParna").join("covers");
-            let _ = std::fs::create_dir_all(&dir);
-            return dir;
-        }
     }
 
     let dir = PathBuf::from("eParna_covers");

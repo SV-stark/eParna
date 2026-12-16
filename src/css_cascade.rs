@@ -675,47 +675,119 @@ pub fn to_subscript(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn is_vowel(ch: char) -> bool {
-    matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
+fn hyphenation_language(lang: &str) -> Option<hyphenation::Language> {
+    use hyphenation::Language;
+    let norm = lang.trim().to_ascii_lowercase().replace('_', "-");
+    if norm.starts_with("zh") || norm.starts_with("ja") || norm.starts_with("ko") {
+        return None;
+    }
+    match norm.as_str() {
+        "en-gb" => Some(Language::EnglishGB),
+        "en" | "en-us" | "" => Some(Language::EnglishUS),
+        "de" | "de-de" | "de-at" | "de-ch" => Some(Language::German1996),
+        "fr" | "fr-fr" | "fr-ca" => Some(Language::French),
+        "es" | "es-es" | "es-mx" => Some(Language::Spanish),
+        "it" | "it-it" => Some(Language::Italian),
+        "pt" | "pt-pt" | "pt-br" => Some(Language::Portuguese),
+        "nl" | "nl-nl" => Some(Language::Dutch),
+        "ru" | "ru-ru" => Some(Language::Russian),
+        "pl" | "pl-pl" => Some(Language::Polish),
+        "sv" | "sv-se" => Some(Language::Swedish),
+        "da" | "da-dk" => Some(Language::Danish),
+        "nb" | "no" => Some(Language::NorwegianBokmal),
+        "nn" => Some(Language::NorwegianNynorsk),
+        "fi" | "fi-fi" => Some(Language::Finnish),
+        "hu" | "hu-hu" => Some(Language::Hungarian),
+        "cs" | "cs-cz" => Some(Language::Czech),
+        "sk" | "sk-sk" => Some(Language::Slovak),
+        "tr" | "tr-tr" => Some(Language::Turkish),
+        "la" => Some(Language::Latin),
+        other => match other.split('-').next().unwrap_or("") {
+            "en" => Some(Language::EnglishUS),
+            "de" => Some(Language::German1996),
+            "fr" => Some(Language::French),
+            "es" => Some(Language::Spanish),
+            "it" => Some(Language::Italian),
+            "pt" => Some(Language::Portuguese),
+            "nl" => Some(Language::Dutch),
+            "ru" => Some(Language::Russian),
+            "pl" => Some(Language::Polish),
+            "sv" => Some(Language::Swedish),
+            "da" => Some(Language::Danish),
+            "fi" => Some(Language::Finnish),
+            "hu" => Some(Language::Hungarian),
+            "cs" => Some(Language::Czech),
+            "tr" => Some(Language::Turkish),
+            _ => None,
+        },
+    }
 }
 
-/// Insert Unicode soft hyphens (`\u{00AD}`) into long alphabetic words for book-grade wrapping.
-pub fn insert_soft_hyphens(text: &str, lang: &str) -> String {
-    let lang_low = lang.to_ascii_lowercase();
-    if lang_low.starts_with("zh") || lang_low.starts_with("ja") || lang_low.starts_with("ko") {
-        return text.to_string();
+fn with_hyphenator<R>(
+    lang: hyphenation::Language,
+    f: impl FnOnce(&hyphenation::Standard) -> R,
+) -> Option<R> {
+    use hyphenation::Load;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<hyphenation::Language, hyphenation::Standard>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if !guard.contains_key(&lang)
+        && let Ok(dict) = hyphenation::Standard::from_embedded(lang)
+    {
+        guard.insert(lang, dict);
     }
+    guard.get(&lang).map(f)
+}
+
+/// Insert Unicode soft hyphens (`\u{00AD}`) into long alphabetic words using
+/// Knuth-Liang dictionary patterns (`hyphenation` crate).
+pub fn insert_soft_hyphens(text: &str, lang: &str) -> String {
+    use hyphenation::Hyphenator;
+    let Some(hyph_lang) = hyphenation_language(lang) else {
+        return text.to_string();
+    };
     let mut out = String::with_capacity(text.len() + 32);
     let mut word = String::new();
     let flush_word = |w: &mut String, dest: &mut String| {
         if w.is_empty() {
             return;
         }
-        let chars: Vec<char> = w.chars().collect();
-        let all_upper = chars.iter().all(|c| !c.is_alphabetic() || c.is_uppercase());
-        if chars.len() >= 7 && !all_upper && chars.iter().all(|c| c.is_ascii_alphabetic()) {
-            let mut last_cut = 0usize;
-            for i in 2..chars.len().saturating_sub(2) {
-                if is_vowel(chars[i - 1])
-                    && !is_vowel(chars[i])
-                    && is_vowel(chars[i + 1])
-                    && i - last_cut >= 3
-                {
-                    let seg: String = chars[last_cut..i].iter().collect();
-                    dest.push_str(&seg);
-                    dest.push('\u{00AD}');
-                    last_cut = i;
+        let char_count = w.chars().count();
+        let all_upper = w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+        if char_count >= 6 && !all_upper {
+            let hyphenated = with_hyphenator(hyph_lang, |dict| {
+                let breaks = dict.hyphenate(w).breaks;
+                if breaks.is_empty() {
+                    return None;
                 }
+                let mut buf = String::with_capacity(w.len() + breaks.len() * 2);
+                let mut prev = 0usize;
+                for b in breaks {
+                    if b > prev && b < w.len() && w.is_char_boundary(b) {
+                        buf.push_str(&w[prev..b]);
+                        buf.push('\u{00AD}');
+                        prev = b;
+                    }
+                }
+                buf.push_str(&w[prev..]);
+                Some(buf)
+            })
+            .flatten();
+            if let Some(h) = hyphenated {
+                dest.push_str(&h);
+            } else {
+                dest.push_str(w);
             }
-            let tail: String = chars[last_cut..].iter().collect();
-            dest.push_str(&tail);
         } else {
             dest.push_str(w);
         }
         w.clear();
     };
     for ch in text.chars() {
-        if ch.is_ascii_alphabetic() {
+        if ch.is_alphabetic() {
             word.push(ch);
         } else {
             flush_word(&mut word, &mut out);

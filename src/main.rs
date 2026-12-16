@@ -1,3 +1,4 @@
+mod command_palette;
 mod config;
 mod css_cascade;
 mod dialogs;
@@ -8,7 +9,9 @@ mod library_view;
 mod models;
 mod network;
 mod renderer;
+mod scrubber;
 mod sidebar;
+mod tts_controller;
 mod ui_helpers;
 
 use base64::Engine as _;
@@ -22,7 +25,7 @@ use gpui_kit::component::{
     popover::Popover,
     resizable::{h_resizable, resizable_panel},
     scroll::{ScrollableElement, Scrollbar},
-    select::{SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     separator::Separator,
     spinner::Spinner,
     tab::{Tab, TabBar},
@@ -55,14 +58,6 @@ pub(crate) fn pick_ebook_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Ebook", SUPPORTED_EXTENSIONS)
         .pick_file()
-}
-
-#[derive(Clone)]
-enum CpEntry {
-    Jump(usize),
-    TocJump(usize, usize),
-    Theme(String),
-    Action(&'static str),
 }
 
 gpui_kit::actions!(
@@ -203,6 +198,7 @@ pub(crate) struct ReaderView {
     pub(crate) justify: bool,
     pub(crate) text_align: String,
     pub(crate) font_family: String,
+    pub(crate) font_state: Entity<SelectState<SearchableVec<String>>>,
     pub(crate) two_page: bool,
     pub(crate) theme: String,
     pub(crate) dark: bool,
@@ -461,6 +457,13 @@ impl ReaderView {
                 .placeholder("Jump to chapter, landmark, theme, or action\u{2026}")
         });
 
+        let font_items = collect_font_families(cx);
+        let font_state = cx.new(|cx| {
+            let mut s = SelectState::new(font_items, None, window, cx).searchable(true);
+            s.set_selected_value(&st.font_family, window, cx);
+            s
+        });
+
         let sidebar_open = st.sidebar_open;
         let sidebar_width = st.sidebar_width.clamp(180.0, 480.0);
         let bionic_reading = st.bionic_reading;
@@ -474,6 +477,7 @@ impl ReaderView {
             justify: st.justify,
             text_align: st.text_align.clone(),
             font_family: st.font_family.clone(),
+            font_state: font_state.clone(),
             two_page: st.two_page,
             theme: st.theme.clone(),
             dark: st.dark,
@@ -595,6 +599,17 @@ impl ReaderView {
                 cx.notify();
             }
         })
+        .detach();
+        cx.subscribe(
+            &font_state,
+            |view, _state, event: &SelectEvent<SearchableVec<String>>, cx| {
+                if let SelectEvent::Confirm(Some(font)) = event {
+                    view.font_family = font.clone();
+                    view.sync_state();
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         let init_palette = view.theme_palette();
@@ -865,11 +880,20 @@ impl ReaderView {
                     }
                 }
             }
+            let had_new_fonts = !font_blobs.is_empty() || !webfont_blobs.is_empty();
             if !font_blobs.is_empty() {
                 let _ = cx.text_system().add_fonts(font_blobs);
             }
             for wf in webfont_blobs {
                 let _ = cx.text_system().add_fonts(vec![wf]);
+            }
+            if had_new_fonts {
+                let current_font = self.font_family.clone();
+                let updated_fonts = collect_font_families(cx);
+                self.font_state.update(cx, |s, cx| {
+                    s.set_items(updated_fonts, window, cx);
+                    s.set_selected_value(&current_font, window, cx);
+                });
             }
         }
         let saved = self
@@ -1770,113 +1794,9 @@ impl ReaderView {
         self.save_state();
         cx.notify();
     }
-    fn stop_tts(&mut self) {
-        if let Some(engine) = &mut self.tts_engine {
-            let _ = engine.stop();
-        }
-        self.tts_speaking = false;
-        self.tts_active_snippet = None;
-    }
-
-    fn apply_tts_rate(engine: &mut tts::Tts, mult: f32) {
-        let normal = engine.normal_rate();
-        let min = engine.min_rate();
-        let max = engine.max_rate();
-        let rate = if mult <= 1.0 {
-            let t = ((mult - 0.5) / 0.5).clamp(0.0, 1.0);
-            min + t * (normal - min)
-        } else {
-            let t = ((mult - 1.0) / 1.5).clamp(0.0, 1.0);
-            normal + t * (max - normal)
-        };
-        let _ = engine.set_rate(rate);
-    }
-
-    fn toggle_tts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tts_speaking {
-            self.stop_tts();
-            cx.notify();
-            return;
-        }
-        let selected = Self::selected_text(window, cx);
-        let text = if !selected.is_empty() {
-            selected
-        } else {
-            self.tts_text.trim().to_string()
-        };
-        if text.is_empty() {
-            notify_simple(
-                window,
-                cx,
-                "Read Aloud",
-                "No text to speak in this section.".into(),
-            );
-            return;
-        }
-        if self.tts_engine.is_none() {
-            match tts::Tts::default() {
-                Ok(engine) => self.tts_engine = Some(engine),
-                Err(e) => {
-                    notify_simple(window, cx, "TTS Unavailable", format!("{e}"));
-                    return;
-                }
-            }
-        }
-        if let Some(engine) = &mut self.tts_engine {
-            Self::apply_tts_rate(engine, self.tts_rate);
-            let snippet = text
-                .split(['.', '!', '?', '\n'])
-                .map(str::trim)
-                .find(|s| s.len() >= 4)
-                .map(|s| s.chars().take(120).collect::<String>());
-            if let Err(e) = engine.speak(text, true) {
-                self.tts_speaking = false;
-                self.tts_active_snippet = None;
-                notify_simple(window, cx, "TTS Error", format!("{e}"));
-            } else {
-                self.tts_speaking = true;
-                self.tts_active_snippet = snippet;
-            }
-        }
-        cx.notify();
-    }
-
-    fn adjust_tts_rate(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.tts_rate = (self.tts_rate + delta).clamp(0.5, 2.5);
-        if let Some(engine) = &mut self.tts_engine {
-            Self::apply_tts_rate(engine, self.tts_rate);
-        }
-        if self.tts_speaking {
-            self.stop_tts();
-            self.toggle_tts(window, cx);
-        } else {
-            cx.notify();
-        }
-    }
 
     fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
         self.zen_mode = !self.zen_mode;
-        cx.notify();
-    }
-    fn cycle_font(&mut self, cx: &mut Context<Self>) {
-        const FONTS: [&str; 10] = [
-            "sans-serif",
-            "serif",
-            "monospace",
-            "system-ui",
-            "Georgia",
-            "Bookerly",
-            "Palatino",
-            "OpenDyslexic",
-            "Cascadia Code",
-            "Courier New",
-        ];
-        let i = FONTS
-            .iter()
-            .position(|f| *f == self.font_family)
-            .unwrap_or(0);
-        self.font_family = FONTS[(i + 1) % FONTS.len()].to_string();
-        self.sync_state();
         cx.notify();
     }
     pub(crate) fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
@@ -2032,142 +1952,6 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn command_palette_entries(&self, cp_q: &str) -> Vec<(String, String, CpEntry)> {
-        let mut out = Vec::new();
-        if let Some(book) = &self.book {
-            let total = book.sections().len();
-            if total > 0 {
-                if cp_q.ends_with('%') {
-                    if let Ok(pct) = cp_q.trim_end_matches('%').trim().parse::<f32>() {
-                        let idx = ((pct / 100.0) * (total as f32)).round() as usize;
-                        out.push((
-                            "cp-jump-pct".into(),
-                            format!("Go to {pct:.0}% (section {})", idx.min(total - 1) + 1),
-                            CpEntry::Jump(idx.min(total - 1)),
-                        ));
-                    }
-                } else if let Ok(n) = cp_q.parse::<usize>()
-                    && n >= 1
-                    && n <= total
-                {
-                    out.push((
-                        "cp-jump-sec".into(),
-                        format!("Go to section {n} of {total}"),
-                        CpEntry::Jump(n - 1),
-                    ));
-                }
-            }
-        }
-        for (i, lm) in self.landmarks.iter().enumerate() {
-            if out.len() >= 14 {
-                break;
-            }
-            if cp_q.is_empty() || lm.label.to_ascii_lowercase().contains(cp_q) {
-                out.push((
-                    format!("cp-lm-{i}"),
-                    format!("Landmark: {}", truncate(&lm.label, 48)),
-                    CpEntry::Jump(lm.section_index),
-                ));
-            }
-        }
-        for (i, item) in self.toc_items.iter().enumerate() {
-            if out.len() >= 14 {
-                break;
-            }
-            if cp_q.is_empty() || item.label.to_ascii_lowercase().contains(cp_q) {
-                out.push((
-                    format!("cp-toc-{i}"),
-                    format!("Chapter: {}", truncate(&item.label, 48)),
-                    CpEntry::TocJump(i, item.section_index),
-                ));
-            }
-        }
-        for t in [
-            "Light",
-            "Sepia",
-            "Dark",
-            "OLED Black",
-            "Nord",
-            "Solarized",
-            "Solarized Dark",
-            "E-Ink",
-        ] {
-            if out.len() >= 14 {
-                break;
-            }
-            if cp_q.is_empty() || format!("theme {t}").to_ascii_lowercase().contains(cp_q) {
-                out.push((
-                    format!("cp-th-{t}"),
-                    format!("Theme: {t}"),
-                    CpEntry::Theme(t.to_string()),
-                ));
-            }
-        }
-        let actions: &[(&str, &str)] = &[
-            ("zen", "Action: Toggle Zen mode"),
-            ("twopage", "Action: Toggle two-page spread"),
-            ("tts", "Action: Toggle read aloud"),
-            ("info", "Action: Book info & analytics"),
-            ("citations", "Action: Academic citations"),
-            ("validate", "Action: Validate EPUB"),
-            ("optimize", "Action: Optimize EPUB 3"),
-            ("export", "Action: Export book\u{2026}"),
-            ("library", "Action: Back to library"),
-        ];
-        for &(act_id, act_label) in actions {
-            if out.len() >= 14 {
-                break;
-            }
-            if cp_q.is_empty() || act_label.to_ascii_lowercase().contains(cp_q) {
-                out.push((
-                    format!("cp-act-{act_id}"),
-                    act_label.to_string(),
-                    CpEntry::Action(act_id),
-                ));
-            }
-        }
-        out
-    }
-
-    fn execute_cp_entry(&mut self, entry: CpEntry, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_palette_open = false;
-        self.command_palette_selected = 0;
-        match entry {
-            CpEntry::Jump(idx) => self.jump(idx, cx),
-            CpEntry::TocJump(toc_idx, idx) => {
-                self.active_toc_index = Some(toc_idx);
-                self.jump(idx, cx);
-            }
-            CpEntry::Theme(name) => self.set_theme(&name, cx),
-            CpEntry::Action(act_id) => match act_id {
-                "zen" => self.toggle_zen_mode(cx),
-                "twopage" => self.toggle_two_page(cx),
-                "tts" => self.toggle_tts(window, cx),
-                "info" => {
-                    if let Some(body) = self.book_info_body() {
-                        self.show_modal("Book info", body, window, cx);
-                    }
-                }
-                "citations" => {
-                    if let Some(body) = self.citations_body() {
-                        self.show_modal("Citations (BibTeX, APA, MLA, Chicago)", body, window, cx);
-                    }
-                }
-                "validate" => {
-                    if let Some(body) = self.validation_body() {
-                        self.show_modal("Validation", body, window, cx);
-                    }
-                }
-                "optimize" => self.optimize_epub(window, cx),
-                "export" => self.open_export_dialog(window, cx),
-                "library" => {
-                    window.set_window_title("eParna");
-                    self.go_library(cx);
-                }
-                _ => {}
-            },
-        }
-    }
     fn cycle_highlight_color(&mut self, cx: &mut Context<Self>) {
         self.highlight_color = match self.highlight_color.as_str() {
             "yellow" => "green".into(),
@@ -3308,22 +3092,10 @@ impl Render for ReaderView {
                             .child("Typeface"),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(self.font_family.clone()),
-                            )
-                            .child(
-                                Button::new("tf-cycle")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Next font")
-                                    .on_click(cx.listener(|v, _, _, cx| v.cycle_font(cx))),
-                            ),
+                        Select::new(&self.font_state)
+                            .xsmall()
+                            .w(rems(13.0))
+                            .placeholder("Select typeface\u{2026}"),
                     ),
             )
             .child(Separator::horizontal().color(palette.border))
@@ -4825,6 +4597,13 @@ fn main() {
 }
 
 fn run_app() {
+    let _single_instance = single_instance::SingleInstance::new("com.svstark.eparna").ok();
+    if let Some(ref inst) = _single_instance
+        && !inst.is_single()
+        && std::env::args().nth(1).is_none()
+    {
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {

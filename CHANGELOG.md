@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-16
+
+### Added
+- **Searchable System & Embedded Font Picker (`src/ui_helpers.rs`, `src/main.rs`)**:
+  - Replaced the fixed 10-font cycle button in the Typography popover with a searchable `Select` populated from `cx.text_system().all_font_names()` and generic CSS families, refreshing automatically when embedded EPUB fonts are loaded.
+- **Dictionary-Based Hyphenation (`src/css_cascade.rs`)**:
+  - Integrated `hyphenation` (`0.8.4`, `embed_all`) for Knuth-Liang soft-hyphenation across 20+ languages mapped from `book_lang`.
+- **Syntax Highlighting with `syntect` (`src/renderer.rs`)**:
+  - Added `syntect` (`5.3.0`) highlighting (`base16-ocean.dark` / `InspiredGitHub`) for `<pre><code>` blocks with fallback to `SyntaxHighlightEngine` for unrecognized languages.
+- **Headless GPUI UI Integration Tests (`src/ui_helpers.rs`, `src/command_palette.rs`)**:
+  - Enabled `gpui-kit/test-support` in `[dev-dependencies]` and added headless `#[gpui_kit::test]` coverage for theme swatches, highlight dots, `collect_font_families`, `Select`, and empty states.
+- **Dev Tooling & Single-Instance Guard (`Cargo.toml`, `src/main.rs`)**:
+  - Exposed optional `inspector` and `profiler` pass-through features on `gpui-kit`.
+  - Added `single-instance` (`0.3.3`) guard in `run_app()` to prevent duplicate blank instances when no CLI file argument is passed.
+
+### Changed & Improved
+- Upgraded `gpui-kit` from `0.13.0` to `1.0.0` (`default-features = false`, `gpui-fast` only) and updated `rust-version` to `1.95`.
+- Standardized config and cover cache paths in `src/config.rs` using `directories::BaseDirs`.
+- Modularized `src/scrubber.rs`, `src/command_palette.rs`, and `src/tts_controller.rs` out of `src/renderer.rs` and `src/main.rs`.
+
 ## [0.11.0] - 2026-12-12
 
 ### Added

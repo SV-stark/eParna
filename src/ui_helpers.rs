@@ -2,7 +2,8 @@ use crate::library::truncate;
 use base64::Engine as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable, progress::Progress, tag::Tag, text::TextView,
+    ActiveTheme as _, Icon, IconName, Sizable, progress::Progress, select::SearchableVec, tag::Tag,
+    text::TextView,
 };
 use gpui_kit::*;
 
@@ -56,6 +57,7 @@ pub fn highlight_dot(
     let swatch = highlight_swatch_color(color);
     let mut outer = div()
         .id(id)
+        .test_support()
         .track_focus(&focus_handle)
         .w(rems(1.375))
         .h(rems(1.375))
@@ -102,6 +104,7 @@ pub fn theme_swatch(
     let is_focused = focus_handle.is_focused(window);
     v_flex()
         .id(id)
+        .test_support()
         .track_focus(&focus_handle)
         .w(rems(6.125))
         .px_2()
@@ -243,6 +246,26 @@ pub fn theme_palette_for(theme: &str, custom_bg: &str, custom_fg: &str) -> Theme
             muted: rgb(0x6b7280).into(),
         },
     }
+}
+
+pub fn collect_font_families(cx: &App) -> SearchableVec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for generic in ["sans-serif", "serif", "monospace", "system-ui"] {
+        let s = generic.to_string();
+        if seen.insert(s.to_ascii_lowercase()) {
+            items.push(s);
+        }
+    }
+    let mut system_fonts = cx.text_system().all_font_names();
+    system_fonts.sort_by_key(|a| a.to_ascii_lowercase());
+    for font in system_fonts {
+        let trimmed = font.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            items.push(trimmed.to_string());
+        }
+    }
+    SearchableVec::new(items)
 }
 
 pub fn section_heading(text: &str) -> AnyElement {
@@ -582,5 +605,80 @@ mod tests {
         let yellow = highlight_swatch_color("yellow");
         let green = highlight_swatch_color("green");
         assert_ne!(yellow, green);
+    }
+}
+
+#[cfg(test)]
+mod gpui_tests {
+    use super::{highlight_dot, theme_palette_for, theme_swatch};
+    use gpui_kit::base::v_flex;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, rgb,
+    };
+
+    struct SwatchTestView {
+        selected_theme: &'static str,
+        selected_color: &'static str,
+    }
+
+    impl Render for SwatchTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let dark_palette = theme_palette_for("Dark", "", "");
+            let view_theme = cx.entity().clone();
+            let view_color = cx.entity().clone();
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(theme_swatch(
+                    "swatch-dark".to_string(),
+                    "Dark",
+                    dark_palette,
+                    self.selected_theme == "Dark",
+                    rgb(0x3b82f6).into(),
+                    move |_, _, cx| {
+                        view_theme.update(cx, |this, cx| {
+                            this.selected_theme = "Dark";
+                            cx.notify();
+                        });
+                    },
+                    window,
+                    cx,
+                ))
+                .child(highlight_dot(
+                    "dot-green".to_string(),
+                    "green",
+                    self.selected_color == "green",
+                    rgb(0x4caf50).into(),
+                    move |_, _, cx| {
+                        view_color.update(cx, |this, cx| {
+                            this.selected_color = "green";
+                            cx.notify();
+                        });
+                    },
+                    window,
+                    cx,
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn test_theme_swatch_and_highlight_dot_headless_clicks(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, window) = cx.add_window_view(|_, _| SwatchTestView {
+            selected_theme: "Light",
+            selected_color: "yellow",
+        });
+
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("swatch-dark", cx);
+            window.click("dot-green", cx);
+        });
+
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.selected_theme, "Dark");
+            assert_eq!(this.selected_color, "green");
+        });
     }
 }
