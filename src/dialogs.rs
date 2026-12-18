@@ -3,7 +3,7 @@ use std::cell::Cell;
 use gpui_kit::base::{SelectableText, h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonVariant, ButtonVariants as _},
     dialog::DialogButtonProps,
     input::{Input, InputState},
     scroll::ScrollableElement as _,
@@ -265,6 +265,167 @@ pub fn open_export_dialog<V: 'static>(
                     .max_h(rems(28.0))
                     .overflow_y_scrollbar()
                     .child(groups_col),
+            )
+    });
+}
+
+pub fn open_quick_look_sheet<V: 'static>(
+    view: Entity<V>,
+    book: crate::models::RecentBook,
+    cover: Option<String>,
+    palette: ThemePalette,
+    on_open: impl Fn(&mut V, std::path::PathBuf, &mut Window, &mut Context<V>) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = crate::library::book_title(&book);
+    let subtitle = crate::library::book_subtitle(&book);
+    let pct = crate::library::book_pct(&book);
+    let fmt = if book.format.is_empty() {
+        "EBOOK".to_string()
+    } else {
+        book.format.to_uppercase()
+    };
+    let path_str = book.path.clone();
+    let exists = std::path::Path::new(&book.path).exists();
+    let mins = book.reading_time_secs / 60;
+    let total_secs = book.total;
+    let current_sec = if total_secs > 0 { book.section + 1 } else { 0 };
+    let status_label = match book.status.as_str() {
+        "finished" => "Finished",
+        "want" => "Want to read",
+        _ => "Reading",
+    };
+
+    window.open_sheet(cx, move |sheet, _, cx| {
+        let view_open = view.clone();
+        let on_open_c = on_open.clone();
+        let open_path = std::path::PathBuf::from(&path_str);
+        let sheet_id = format!("ql-{:x}", crate::library::simple_hash(&path_str));
+        sheet
+            .title(title.clone())
+            .size(rems(25.0))
+            .child(
+                v_flex()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .items_start()
+                            .child(crate::ui_helpers::cover_art(
+                                sheet_id,
+                                cover.clone(),
+                                &title,
+                                &book.format,
+                                palette,
+                                96.0,
+                                136.0,
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(subtitle.clone()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .flex_wrap()
+                                            .child(Tag::secondary().xsmall().child(fmt.clone()))
+                                            .child(Tag::secondary().xsmall().child(status_label)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Progress"),
+                                    )
+                                    .child(format!("{pct:.0}% (Sec {current_sec}/{total_secs})")),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Time read"),
+                                    )
+                                    .child(format!("{mins} min")),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("File path"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(path_str.clone()),
+                                    ),
+                            ),
+                    ),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("ql-close")
+                            .outline()
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_sheet(cx)),
+                    )
+                    .when(exists, |f| {
+                        f.child(
+                            Button::new("ql-open")
+                                .primary()
+                                .icon(IconName::BookOpen)
+                                .label(if current_sec > 1 {
+                                    "Resume book"
+                                } else {
+                                    "Open book"
+                                })
+                                .on_click(move |_, window, cx| {
+                                    window.close_sheet(cx);
+                                    view_open.update(cx, |v, cx| {
+                                        on_open_c(v, open_path.clone(), window, cx)
+                                    });
+                                }),
+                        )
+                    }),
             )
     });
 }

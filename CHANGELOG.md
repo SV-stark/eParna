@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-18
+
+### Added
+- **Native Window Chrome (`src/main.rs`, `src/library_view.rs`)**:
+  - Integrated `gpui_kit::component::TitleBar` and `TitleBar::window_options()` for native window chrome and drag regions in both Library and Reader views (hidden in Zen mode).
+- **Library Quick Look, Context Menu & Keyboard Navigation (`src/dialogs.rs`, `src/library_view.rs`, `src/main.rs`)**:
+  - Added a `Sheet`-based Quick Look preview (`open_quick_look_sheet`, `Space` / eye button) showing cover art, metadata, progress, reading time, and file path.
+  - Added right-click `ContextMenu` (`PopupMenuItem`) actions on Library rows and cards, plus arrow-key / `Enter` / `Space` keyboard navigation.
+- **Multi-Book Tabs, Split-Pane Comparison & Reading Profiles (`src/main.rs`, `src/ui_helpers.rs`, `src/actions.rs`, `src/command_palette.rs`)**:
+  - Added in-window multi-book `TabBar` with per-tab close buttons (`OpenBookTab`, `close_book_tab`).
+  - Added a resizable `h_resizable` Split-Pane comparison view (`ToggleSplitPane`, `Ctrl+Shift+S`, Command Palette `split`).
+  - Added one-click **Reading Profiles** (`Novel`, `Academic`, `Night`, `Focus`) in the Appearance & Typography popover.
+- **Dev-Only Diagnostics (`src/dev_log.rs`, `src/main.rs`)**:
+  - Added `#[cfg(debug_assertions)]` panic hook and session logger writing to `eparna-dev.log` in the app config directory (compiled out in release builds).
+
+### Changed & Improved
+- Upgraded `ebook-rs` to `0.22.0` and enabled lazy EPUB hydration (`.lazy(true)`) in `open_book_path` (`src/library.rs`).
+- Staged secondary book metadata (`ade_page_map`, `chapter_ticks`, `content_hash`, and `save_library_index`) off the UI thread after switching to the reader view (`src/main.rs`).
+- Switched Library cover thumbnails in `cover_art` (`src/ui_helpers.rs`, `src/library.rs`) to native `gpui_kit::img(PathBuf)` instead of base64 `TextView::html`, and virtualized Library Grid View with `v_virtual_list` (`src/library_view.rs`).
+- Added missing-file detection and `Locate…` relink affordance to Library List View (`src/library_view.rs`).
+- Audited UI against `gpui-kit` Coding and Design Guides: fixed UTF-8 mojibake (`·`, `—`, `…`), replaced index-based grid `ElementId`s with path hashes, switched layout tokens to `rems`/`cx.theme().primary`, added keyboard activation to swatches/dots, added tooltips and Command Palette focus restoration, and set `[profile.dev.package."*"] opt-level = 2` in `Cargo.toml`.
+
 ## [0.11.1] - 2026-12-16
 
 ### Added

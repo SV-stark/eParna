@@ -56,8 +56,19 @@ pub fn mime_ext(mime: &str) -> &'static str {
     }
 }
 
-/// Open a book from a path, using zero-copy memory mapping for files > 16 MiB.
+/// Open a book from a path, using lazy EPUB section hydration for `.epub` files
+/// and zero-copy memory mapping for large non-EPUB files (> 16 MiB).
 pub fn open_book_path(path: &Path) -> Result<ebook_rs::Book, ebook_rs::EbookError> {
+    let is_epub = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub") || e.eq_ignore_ascii_case("kepub"));
+    if is_epub
+        && path.is_file()
+        && let Ok(book) = ebook_rs::Book::options().lazy(true).open_file(path)
+    {
+        return Ok(book);
+    }
     let use_mmap =
         path.is_file() && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 16 * 1024 * 1024;
     if use_mmap && let Ok(book) = ebook_rs::Book::options().mmap(true).open_file(path) {
@@ -234,8 +245,12 @@ pub fn book_subtitle(r: &RecentBook) -> String {
 pub fn cover_for(covers: &HashMap<String, String>, r: &RecentBook) -> Option<String> {
     if r.cover.is_empty() {
         None
+    } else if let Some(cached) = covers.get(&r.cover) {
+        Some(cached.clone())
+    } else if std::path::Path::new(&r.cover).exists() {
+        Some(r.cover.clone())
     } else {
-        covers.get(&r.cover).cloned()
+        None
     }
 }
 

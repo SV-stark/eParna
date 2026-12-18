@@ -81,7 +81,7 @@ impl ReaderView {
                             item = item.child(
                                 div()
                                     .pl_2()
-                                    .text_size(px(10.0))
+                                    .text_xs()
                                     .text_color(palette.muted)
                                     .child(format!("in: {breadcrumb}")),
                             );
@@ -149,7 +149,7 @@ impl ReaderView {
                         let indent = (item.depth.min(4) as f32) * 14.0;
                         let max_chars = 32usize.saturating_sub(item.depth.min(4) * 2).max(16);
                         let display_label = if item.depth > 0 {
-                            format!("Â· {}", truncate(&item.label, max_chars))
+                            format!("\u{00b7} {}", truncate(&item.label, max_chars))
                         } else {
                             truncate(&item.label, max_chars)
                         };
@@ -391,7 +391,7 @@ impl ReaderView {
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(palette.muted)
                                                         .child(format!(
-                                                            "Sec {} Â· {kind_label}",
+                                                            "Sec {} \u{00b7} {kind_label}",
                                                             sec + 1
                                                         )),
                                                 ),

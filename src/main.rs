@@ -1,6 +1,8 @@
+mod actions;
 mod command_palette;
 mod config;
 mod css_cascade;
+mod dev_log;
 mod dialogs;
 mod export;
 mod html_utils;
@@ -14,11 +16,11 @@ mod sidebar;
 mod tts_controller;
 mod ui_helpers;
 
-use base64::Engine as _;
+use actions::*;
 use ebook_rs::SearchResult;
 use gpui_kit::base::{TextSelection, h_flex, v_flex};
 use gpui_kit::component::{
-    Icon, IconName, Root, Sizable, VirtualListScrollHandle,
+    Icon, IconName, Root, Sizable, TitleBar, VirtualListScrollHandle,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     menu::DropdownMenu as _,
@@ -27,7 +29,6 @@ use gpui_kit::component::{
     scroll::{ScrollableElement, Scrollbar},
     select::{SearchableVec, Select, SelectEvent, SelectState},
     separator::Separator,
-    spinner::Spinner,
     tab::{Tab, TabBar},
     text::TextView,
     theme::{ActiveTheme, Theme, ThemeMode},
@@ -60,36 +61,9 @@ pub(crate) fn pick_ebook_file() -> Option<PathBuf> {
         .pick_file()
 }
 
-gpui_kit::actions!(
-    eparna,
-    [
-        BookInfo,
-        ShowXRay,
-        ValidateBook,
-        ShowCitations,
-        OpenExport,
-        OptimizeEpub,
-        ExportNotes,
-        CopySelection,
-        ToggleRtl,
-        OpenFile,
-        ToggleFullscreen,
-        NewWindow,
-        ExportSync,
-        ImportSync,
-        ExportKoreader,
-        ImportKoreader,
-        ShowShortcuts,
-        ToggleFindBar,
-        ToggleBookmark,
-        ToggleCommandPalette,
-        ToggleZenMode,
-        ToggleSidebar,
-    ]
-);
-
 fn notify_simple(window: &mut Window, cx: &mut Context<ReaderView>, title: &str, message: String) {
     use gpui_kit::component::WindowExt;
+    dev_log!("notify: {title} - {message}");
     window.push_notification(
         gpui_kit::component::notification::Notification::new()
             .title(title)
@@ -164,6 +138,12 @@ pub(crate) type PrewarmedDomSlot = std::sync::Arc<
     >,
 >;
 
+#[derive(Clone)]
+pub(crate) struct OpenBookTab {
+    pub(crate) path: PathBuf,
+    pub(crate) title: String,
+}
+
 pub(crate) struct ReaderView {
     pub(crate) state: PersistedState,
     pub(crate) show_library: bool,
@@ -172,6 +152,8 @@ pub(crate) struct ReaderView {
     pub(crate) book_pool: std::sync::Arc<ebook_rs::BookPool>,
     pub(crate) library_index: ebook_rs::LibraryIndex,
     pub(crate) library_list_scroll: VirtualListScrollHandle,
+    pub(crate) library_grid_scroll: VirtualListScrollHandle,
+    pub(crate) library_selected_path: Option<String>,
     pub(crate) book_path: Option<PathBuf>,
     pub(crate) current: usize,
     pub(crate) html: String,
@@ -292,6 +274,10 @@ pub(crate) struct ReaderView {
     pub(crate) tts_rate: f32,
     pub(crate) tts_text: String,
     pub(crate) tts_active_snippet: Option<String>,
+    pub(crate) open_tabs: Vec<OpenBookTab>,
+    pub(crate) active_tab: usize,
+    pub(crate) split_pane_open: bool,
+    pub(crate) split_section: usize,
 }
 
 impl ReaderView {
@@ -338,7 +324,7 @@ impl ReaderView {
                             }
                             if updated {
                                 view.save_state();
-                                view.load_covers_from_disk();
+                                view.load_covers_from_disk(cx);
                                 cx.notify();
                             }
                         });
@@ -347,31 +333,11 @@ impl ReaderView {
                 .detach();
             }
         }
-        self.load_covers_from_disk();
+        self.load_covers_from_disk(cx);
     }
 
-    fn load_covers_from_disk(&mut self) {
-        for r in &self.state.recent {
-            if r.cover.is_empty() || self.covers.contains_key(&r.cover) {
-                continue;
-            }
-            let p = PathBuf::from(&r.cover);
-            let Ok(bytes) = std::fs::read(&p) else {
-                continue;
-            };
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png");
-            let mime = match ext {
-                "jpg" | "jpeg" => "image/jpeg",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                "bmp" => "image/bmp",
-                "svg" => "image/svg+xml",
-                _ => "image/png",
-            };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            self.covers
-                .insert(r.cover.clone(), format!("data:{};base64,{}", mime, b64));
-        }
+    fn load_covers_from_disk(&mut self, _cx: &mut Context<Self>) {
+        // Cover thumbnails are loaded directly from disk paths via gpui_kit::img(PathBuf).
     }
 
     fn theme_palette(&self) -> ThemePalette {
@@ -495,6 +461,8 @@ impl ReaderView {
             })),
             library_index: load_library_index(),
             library_list_scroll: VirtualListScrollHandle::new(),
+            library_grid_scroll: VirtualListScrollHandle::new(),
+            library_selected_path: None,
             book_path: None,
             current: 0,
             html: String::new(),
@@ -582,6 +550,10 @@ impl ReaderView {
             tts_rate: 1.0,
             tts_text: String::new(),
             tts_active_snippet: None,
+            open_tabs: Vec::new(),
+            active_tab: 0,
+            split_pane_open: false,
+            split_section: 0,
         };
 
         cx.observe(&custom_bg_input, |view, input, cx| {
@@ -716,7 +688,8 @@ impl ReaderView {
             .and_then(|s| s.to_str())
             .unwrap_or("eBook")
             .to_string();
-        self.busy_message = Some(format!("Opening {label}â€¦"));
+        self.busy_message = Some(format!("Opening {label}\u{2026}"));
+        dev_log!("open_file_inner: {}", path.display());
         cx.notify();
 
         let bg = cx.background_executor().clone();
@@ -726,6 +699,7 @@ impl ReaderView {
         cx.spawn_in(window, async move |view, cx| {
             let parsed = bg
                 .spawn(async move {
+                    let t0 = std::time::Instant::now();
                     let key_str = path_bg.to_string_lossy().to_string();
                     let pool_key = if let Some(pp) = &passphrase_bg {
                         format!("{key_str}#pp={}", simple_hash(pp))
@@ -742,60 +716,38 @@ impl ReaderView {
                         };
                         book.layout_mut().asset_delivery =
                             ebook_rs::AssetDeliveryStrategy::InlinedStyle;
-                        if book.locations().total_locations == 0 {
-                            book.generate_locations(1000);
-                        }
                         Ok(book)
                     })?;
+                    let t_open = t0.elapsed().as_secs_f32();
                     let key = key_str;
                     let cover = cache_cover_to_disk(&book, &key);
-                    let file_size = std::fs::metadata(&path_bg).map(|m| m.len()).unwrap_or(0);
-                    let content_hash = if file_size <= 32 * 1024 * 1024 {
-                        book.fingerprint().content_hash
-                    } else {
-                        String::new()
-                    };
+                    let t_cover = t0.elapsed().as_secs_f32();
                     let items = build_toc_items(&book);
                     let landmarks = build_landmark_items(&book);
-                    let ade_pages = book.ade_page_map();
-                    let total = book.sections().len();
-                    let step = (total / 40).max(1);
-                    let chapter_ticks: Vec<f32> = (1..total)
-                        .step_by(step)
-                        .map(|idx| {
-                            let pct = book
-                                .to_readium_locator(idx, 0)
-                                .ok()
-                                .map(|l| (l.locations.total_progression * 100.0) as f32)
-                                .unwrap_or_else(|| (idx as f32 / total.max(1) as f32) * 100.0);
-                            (pct / 100.0).clamp(0.0, 1.0)
-                        })
-                        .collect();
-                    Ok::<_, ebook_rs::EbookError>((
-                        book,
-                        cover,
-                        content_hash,
-                        items,
-                        landmarks,
-                        ade_pages,
-                        chapter_ticks,
-                    ))
+                    dev_log!(
+                        "bg parse timings (fast open): open={:.2}s cover={:.2}s total={:.2}s",
+                        t_open,
+                        t_cover - t_open,
+                        t0.elapsed().as_secs_f32()
+                    );
+                    Ok::<_, ebook_rs::EbookError>((book, cover, items, landmarks))
                 })
                 .await;
 
-            let _ = view.update_in(cx, |view, window, cx| {
+            let update_res = view.update_in(cx, |view, window, cx| {
+                dev_log!("open_file_inner: bg parse finished, updating view");
                 view.busy_message = None;
                 match parsed {
-                    Ok((book, cover, content_hash, items, landmarks, ade_pages, chapter_ticks)) => {
+                    Ok((book, cover, items, landmarks)) => {
                         view.finish_open_book(
                             path,
                             book,
                             cover,
-                            content_hash,
+                            String::new(),
                             items,
                             landmarks,
-                            ade_pages,
-                            chapter_ticks,
+                            Vec::new(),
+                            Vec::new(),
                             window,
                             cx,
                         );
@@ -810,12 +762,16 @@ impl ReaderView {
                             view.passphrase_error = msg;
                             view.open_passphrase_dialog(window, cx);
                         } else {
+                            dev_log!("open_file_inner failed: {msg}");
                             notify_simple(window, cx, "Open failed", msg);
                         }
                     }
                 }
                 cx.notify();
             });
+            if let Err(err) = update_res {
+                dev_log!("open_file_inner: view.update_in failed: {err}");
+            }
         })
         .detach();
     }
@@ -837,7 +793,32 @@ impl ReaderView {
         self.focus_handle.focus(window, cx);
         self.ade_pages = ade_pages;
         let title = book.metadata().title.clone();
-        window.set_window_title(&format!("{} â€” eParna", title));
+        window.set_window_title(&format!("{} \u{2014} eParna", title));
+        if let Some(ix) = self.open_tabs.iter().position(|t| t.path == path) {
+            self.active_tab = ix;
+            self.open_tabs[ix].title = if title.is_empty() {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Book")
+                    .to_string()
+            } else {
+                title.clone()
+            };
+        } else {
+            let tab_title = if title.is_empty() {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Book")
+                    .to_string()
+            } else {
+                title.clone()
+            };
+            self.open_tabs.push(OpenBookTab {
+                path: path.clone(),
+                title: tab_title,
+            });
+            self.active_tab = self.open_tabs.len() - 1;
+        }
 
         // Detect Manga / Comic Right-to-Left (RTL) reading flow and book language
         self.rtl_mode = book.metadata().direction == ebook_rs::PageProgressionDirection::Rtl;
@@ -852,7 +833,63 @@ impl ReaderView {
         let prev_len = self.library_index.len();
         index_book_into(&mut self.library_index, &path, &book);
         if self.library_index.len() != prev_len {
-            save_library_index(&self.library_index);
+            let idx_snapshot = self.library_index.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    save_library_index(&idx_snapshot);
+                })
+                .detach();
+        }
+        // Staged secondary metadata (ADE pages, chapter ticks, content hash) computed off-thread
+        // after switching to the reader view.
+        {
+            let book_bg = std::sync::Arc::clone(&book);
+            let path_bg = path.clone();
+            let path_check = path.clone();
+            let key_bg = key.clone();
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |view, cx| {
+                let (ade_pages, chapter_ticks, hash) = bg
+                    .spawn(async move {
+                        let ade = book_bg.ade_page_map();
+                        let total = book_bg.sections().len();
+                        let step = (total / 40).max(1);
+                        let ticks: Vec<f32> = (1..total)
+                            .step_by(step)
+                            .map(|idx| {
+                                let pct = book_bg
+                                    .to_readium_locator(idx, 0)
+                                    .ok()
+                                    .map(|l| (l.locations.total_progression * 100.0) as f32)
+                                    .unwrap_or_else(|| (idx as f32 / total.max(1) as f32) * 100.0);
+                                (pct / 100.0).clamp(0.0, 1.0)
+                            })
+                            .collect();
+                        let file_size = std::fs::metadata(&path_bg).map(|m| m.len()).unwrap_or(0);
+                        let content_hash = if file_size <= 32 * 1024 * 1024 {
+                            book_bg.fingerprint().content_hash
+                        } else {
+                            String::new()
+                        };
+                        (ade, ticks, content_hash)
+                    })
+                    .await;
+                let _ = view.update(cx, |v, cx| {
+                    if v.book_path.as_ref() == Some(&path_check) {
+                        v.ade_pages = ade_pages;
+                        v.chapter_ticks = chapter_ticks;
+                    }
+                    if !hash.is_empty()
+                        && let Some(r) = v.state.recent.iter_mut().find(|r| r.path == key_bg)
+                        && r.content_hash.is_empty()
+                    {
+                        r.content_hash = hash;
+                        v.save_state();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         if !self.loaded_font_books.contains(&key) {
             self.loaded_font_books.insert(key.clone());
@@ -1010,6 +1047,12 @@ impl ReaderView {
         self.reading_start = std::time::Instant::now();
         self.search_results.clear();
         self.show_library = false;
+        dev_log!(
+            "finish_open_book: '{}' sections={} show_library={}",
+            title,
+            total,
+            self.show_library
+        );
 
         let len = self.book.as_ref().map(|b| b.sections().len()).unwrap_or(0);
         let idx = saved
@@ -1800,6 +1843,7 @@ impl ReaderView {
         cx.notify();
     }
     pub(crate) fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
+        dev_log!("set_theme: {theme}");
         self.theme = theme.to_string();
         self.dark = is_dark_theme(&self.theme);
         let palette = self.theme_palette();
@@ -1834,6 +1878,119 @@ impl ReaderView {
         };
         self.set_theme(next, cx);
     }
+    pub(crate) fn filtered_recent_books(&self, q: &str) -> Vec<RecentBook> {
+        let mut recent = self.state.recent.clone();
+        match self.library_sort {
+            1 => recent.sort_by_key(|a| a.title.to_lowercase()),
+            2 => recent.sort_by_key(|a| a.path.to_lowercase()),
+            _ => {}
+        }
+        recent
+            .into_iter()
+            .filter(|r| {
+                if self.library_favorites_only && !r.favorite {
+                    return false;
+                }
+                match self.library_shelf_filter {
+                    1 if r.status == "finished" || r.status == "want" => return false,
+                    2 if !r.favorite => return false,
+                    3 if r.status != "finished" && !(r.total > 0 && r.section + 1 >= r.total) => {
+                        return false;
+                    }
+                    4 if r.status != "want" => return false,
+                    _ => {}
+                }
+                q.is_empty()
+                    || r.title.to_lowercase().contains(q)
+                    || r.author.to_lowercase().contains(q)
+                    || r.path.to_lowercase().contains(q)
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_quick_look(
+        &mut self,
+        book: RecentBook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        dev_log!("open_quick_look: {}", book.path);
+        let palette = self.theme_palette();
+        let cover = cover_for(&self.covers, &book);
+        let view = cx.entity().clone();
+        crate::dialogs::open_quick_look_sheet(
+            view,
+            book,
+            cover,
+            palette,
+            |v, path, window, cx| v.open_file(path, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_reading_profile(
+        &mut self,
+        profile: ReadingProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.font_family = profile.font_family.to_string();
+        let font_val = self.font_family.clone();
+        self.font_state.update(cx, |s, cx| {
+            s.set_selected_value(&font_val, window, cx);
+        });
+        self.font_size = profile.font_size;
+        self.line_height = profile.line_height;
+        self.max_width = profile.max_width;
+        self.hyphenation = profile.hyphenation;
+        self.bionic_reading = profile.bionic_reading;
+        self.set_theme(profile.theme, cx);
+    }
+
+    pub(crate) fn toggle_split_pane(&mut self, cx: &mut Context<Self>) {
+        self.split_pane_open = !self.split_pane_open;
+        if self.split_pane_open {
+            self.split_section = self.current;
+        }
+        dev_log!(
+            "toggle_split_pane: open={} section={}",
+            self.split_pane_open,
+            self.split_section
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn close_book_tab(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ix >= self.open_tabs.len() {
+            return;
+        }
+        let was_active = ix == self.active_tab;
+        self.open_tabs.remove(ix);
+        if self.open_tabs.is_empty() {
+            self.active_tab = 0;
+            window.set_window_title("eParna");
+            self.go_library(cx);
+            return;
+        }
+        if was_active {
+            let next_ix = ix.min(self.open_tabs.len() - 1);
+            self.active_tab = next_ix;
+            let next_path = self.open_tabs[next_ix].path.clone();
+            self.open_file(next_path, window, cx);
+        } else if ix < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+            cx.notify();
+        } else {
+            cx.notify();
+        }
+    }
+
     fn toggle_rtl(&mut self, cx: &mut Context<Self>) {
         self.rtl_mode = !self.rtl_mode;
         cx.notify();
@@ -2235,7 +2392,7 @@ Sidebars & Panels:
                         cx,
                         "Saved Optimized EPUB",
                         format!(
-                            "{} ({n} bytes Â· saved {} B, {} deduped assets, {} purged CSS rules)",
+                            "{} ({n} bytes \u{00b7} saved {} B, {} deduped assets, {} purged CSS rules)",
                             path.display(),
                             report.saved_bytes,
                             report.deduplicated_assets_count,
@@ -2473,7 +2630,9 @@ impl Render for ReaderView {
                     let ch_mins = (bp.chapter_time_left_minutes * (1.0 - scroll_frac))
                         .ceil()
                         .max(1.0) as usize;
-                    status_time_parts.push(format!("{rem_words} words Â· ~{ch_mins}m left in ch."));
+                    status_time_parts.push(format!(
+                        "{rem_words} words \u{00b7} ~{ch_mins}m left in ch."
+                    ));
                 }
                 let book_mins = (bp.book_time_left_minutes
                     - bp.chapter_time_left_minutes * scroll_frac)
@@ -2494,8 +2653,9 @@ impl Render for ReaderView {
                 if sec_words > 0 {
                     let rem_words = ((1.0 - scroll_frac) * sec_words as f32).round() as usize;
                     let sec_mins = ((rem_words as f32 / wpm).ceil() as usize).max(1);
-                    status_time_parts
-                        .push(format!("{rem_words} words Â· ~{sec_mins}m left in ch."));
+                    status_time_parts.push(format!(
+                        "{rem_words} words \u{00b7} ~{sec_mins}m left in ch."
+                    ));
                 }
                 let total_sections = b.sections().len();
                 if total_sections > self.current + 1 && sec_words > 0 {
@@ -2520,8 +2680,8 @@ impl Render for ReaderView {
         } else {
             status_left_parts.push("No book open".into());
         }
-        let status_left = status_left_parts.join("  Â·  ");
-        let status_center = status_time_parts.join("  Â·  ");
+        let status_left = status_left_parts.join("  \u{00b7}  ");
+        let status_center = status_time_parts.join("  \u{00b7}  ");
         let font_size = self.font_size;
         let margin = self.margin;
         let max_width = self.max_width;
@@ -2554,17 +2714,17 @@ impl Render for ReaderView {
             SidebarMode::Dictionary => 5,
         };
         let sb_title = match self.sidebar_mode {
-            SidebarMode::Contents => format!("Contents Â· {}", self.toc_items.len()),
-            SidebarMode::Bookmarks => format!("Bookmarks Â· {}", self.bookmarks.len()),
-            SidebarMode::Annotations => format!("Notes Â· {}", self.annotations.len()),
+            SidebarMode::Contents => format!("Contents \u{00b7} {}", self.toc_items.len()),
+            SidebarMode::Bookmarks => format!("Bookmarks \u{00b7} {}", self.bookmarks.len()),
+            SidebarMode::Annotations => format!("Notes \u{00b7} {}", self.annotations.len()),
             SidebarMode::Search => {
                 if self.search_results.is_empty() {
                     "Search".to_string()
                 } else {
-                    format!("Search Â· {}", self.search_results.len())
+                    format!("Search \u{00b7} {}", self.search_results.len())
                 }
             }
-            SidebarMode::Footnotes => format!("Footnotes Â· {}", self.cached_footnotes.len()),
+            SidebarMode::Footnotes => format!("Footnotes \u{00b7} {}", self.cached_footnotes.len()),
             SidebarMode::Dictionary => "Dictionary".to_string(),
         };
 
@@ -2716,7 +2876,7 @@ impl Render for ReaderView {
                         .text_color(palette.fg)
                         .child(book_title_short),
                 )
-                .child(div().text_sm().text_color(palette.muted).child("Â·"))
+                .child(div().text_sm().text_color(palette.muted).child("\u{00b7}"))
                 .child(div().text_sm().text_color(palette.muted).child(ch.clone()))
                 .into_any_element(),
             _ => div()
@@ -2877,8 +3037,8 @@ impl Render for ReaderView {
         };
 
         let mut typography_popover = v_flex()
-            .w(px(352.0))
-            .max_h(px(560.0))
+            .w(rems(22.0))
+            .max_h(rems(32.0))
             .gap_3()
             .p_4()
             .rounded_lg()
@@ -2916,22 +3076,51 @@ impl Render for ReaderView {
                             .tooltip("Reset typography to defaults")
                             .on_click(cx.listener(|v, _, _, cx| v.reset_display(cx))),
                     ),
-            )
-            .child(theme_grid);
-
+            );
+        let mut typo_body = v_flex().gap_3().child(theme_grid);
         if self.theme == "Custom" {
-            typography_popover = typography_popover.child(
+            typo_body = typo_body.child(
                 h_flex()
                     .gap_2()
                     .items_center()
                     .child(div().text_xs().text_color(palette.muted).child("Bg"))
-                    .child(Input::new(&self.custom_bg_input).xsmall().w(px(108.0)))
+                    .child(Input::new(&self.custom_bg_input).xsmall().w(rems(6.75)))
                     .child(div().text_xs().text_color(palette.muted).child("Fg"))
-                    .child(Input::new(&self.custom_fg_input).xsmall().w(px(108.0))),
+                    .child(Input::new(&self.custom_fg_input).xsmall().w(rems(6.75))),
             );
         }
 
-        typography_popover = typography_popover
+        let mut profile_row = h_flex().gap_1().flex_wrap();
+        for profile in READING_PROFILES {
+            let active = self.theme == profile.theme
+                && self.font_family == profile.font_family
+                && (self.font_size - profile.font_size).abs() < 0.5
+                && self.bionic_reading == profile.bionic_reading;
+            let prof_copy = *profile;
+            let btn = Button::new(format!("prof-{}", profile.id))
+                .xsmall()
+                .label(profile.label);
+            let btn = if active { btn.outline() } else { btn.ghost() };
+            profile_row = profile_row.child(btn.on_click(cx.listener(move |v, _, window, cx| {
+                v.apply_reading_profile(prof_copy, window, cx);
+            })));
+        }
+
+        typo_body = typo_body
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Profile"),
+                    )
+                    .child(profile_row),
+            )
             .child(Separator::horizontal().color(palette.border))
             .child(
                 h_flex()
@@ -3106,12 +3295,14 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Decrease font size (-)")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_font_size(-1.0, cx)))
                     .into_any_element(),
                 Button::new("fs-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Increase font size (+)")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_font_size(1.0, cx)))
                     .into_any_element(),
             ))
@@ -3122,12 +3313,14 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Decrease line height")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_line_height(-0.1, cx)))
                     .into_any_element(),
                 Button::new("lh-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Increase line height")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_line_height(0.1, cx)))
                     .into_any_element(),
             ))
@@ -3138,12 +3331,14 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Decrease page margin")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_margin(-4.0, cx)))
                     .into_any_element(),
                 Button::new("mg-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Increase page margin")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_margin(4.0, cx)))
                     .into_any_element(),
             ))
@@ -3154,12 +3349,14 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Narrow text column")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_width(-40.0, cx)))
                     .into_any_element(),
                 Button::new("mw-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Widen text column")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_width(40.0, cx)))
                     .into_any_element(),
             ))
@@ -3170,12 +3367,14 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Decrease reading speed")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_wpm(-20, cx)))
                     .into_any_element(),
                 Button::new("wpm-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Increase reading speed")
                     .on_click(cx.listener(|v, _, _, cx| v.adjust_wpm(20, cx)))
                     .into_any_element(),
             ))
@@ -3186,15 +3385,26 @@ impl Render for ReaderView {
                     .xsmall()
                     .outline()
                     .icon(IconName::Minus)
+                    .tooltip("Decrease TTS speed")
                     .on_click(cx.listener(|v, _, window, cx| v.adjust_tts_rate(-0.1, window, cx)))
                     .into_any_element(),
                 Button::new("tts-inc")
                     .xsmall()
                     .outline()
                     .icon(IconName::Plus)
+                    .tooltip("Increase TTS speed")
                     .on_click(cx.listener(|v, _, window, cx| v.adjust_tts_rate(0.1, window, cx)))
                     .into_any_element(),
             ));
+
+        typography_popover = typography_popover.child(
+            div()
+                .id("typo-pop-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(typo_body),
+        );
 
         let aa_popover = Popover::new("aa-pop")
             .anchor(Anchor::TopRight)
@@ -3209,6 +3419,19 @@ impl Render for ReaderView {
                 cx.notify();
             }))
             .child(typography_popover);
+
+        let split_btn = {
+            let b = Button::new("split-btn")
+                .small()
+                .icon(IconName::LayoutDashboard)
+                .tooltip("Toggle split-pane comparison (Ctrl+Shift+S)");
+            let b = if self.split_pane_open {
+                b.outline()
+            } else {
+                b.ghost()
+            };
+            b.on_click(cx.listener(|v, _, _, cx| v.toggle_split_pane(cx)))
+        };
 
         let right_controls = h_flex()
             .gap_1()
@@ -3248,6 +3471,7 @@ impl Render for ReaderView {
             })
             .child(tts_btn)
             .child(Separator::vertical().h(px(16.0)).color(palette.border))
+            .child(split_btn)
             .child(
                 Button::new("hdr-theme-toggle")
                     .small()
@@ -3273,20 +3497,21 @@ impl Render for ReaderView {
             )
             .child(more_btn);
 
-        let header = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_1p5()
+        let header = TitleBar::new()
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .child(left_controls)
-            .child(header_title_el)
-            .child(right_controls);
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .pr_2()
+                    .child(left_controls)
+                    .child(header_title_el)
+                    .child(right_controls),
+            );
 
         // In-page search bar
         let find_bar = if self.show_find_bar {
@@ -3664,6 +3889,130 @@ impl Render for ReaderView {
             })
             .child(margin_next);
 
+        let total_sections_count = self.book.as_ref().map(|b| b.sections().len()).unwrap_or(0);
+        let split_view = if self.split_pane_open && total_sections_count > 0 {
+            let split_sec = self.split_section.min(total_sections_count - 1);
+            let split_html = self
+                .book
+                .as_ref()
+                .and_then(|b| b.get_section(split_sec).ok())
+                .map(|s| s.raw_html)
+                .unwrap_or_default();
+            let split_dom = self.book.as_ref().and_then(|b| {
+                b.get_section(split_sec).ok().map(|s| {
+                    prepare_section_dom(
+                        &s.raw_html,
+                        b,
+                        &s.full_path,
+                        sanitize_theme_for(&self.theme),
+                        self.bionic_reading,
+                    )
+                })
+            });
+            let split_header = h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .px_3()
+                .py_1()
+                .bg(palette.surface)
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.muted)
+                        .child(format!(
+                            "Compare \u{00b7} Sec {}/{}",
+                            split_sec + 1,
+                            total_sections_count
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("split-prev")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ChevronLeft)
+                                .tooltip("Previous comparison section")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.split_section = v.split_section.saturating_sub(1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("split-sync")
+                                .xsmall()
+                                .ghost()
+                                .label("Sync")
+                                .tooltip("Jump comparison pane to current section")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.split_section = v.current;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("split-next")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ChevronRight)
+                                .tooltip("Next comparison section")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.split_section =
+                                        (v.split_section + 1).min(total_sections_count - 1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("split-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Close split pane")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.split_pane_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            let compare_pane = v_flex()
+                .size_full()
+                .bg(palette.bg)
+                .border_l_1()
+                .border_color(palette.border)
+                .child(split_header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .justify_center()
+                        .child(render_page(
+                            "compare-pane".to_string(),
+                            split_sec,
+                            None,
+                            split_dom.as_ref(),
+                            split_html,
+                        )),
+                );
+            h_resizable("reader-compare-split")
+                .child(resizable_panel().child(content))
+                .child(
+                    resizable_panel()
+                        .size(px(380.0))
+                        .size_range(px(220.0)..px(700.0))
+                        .child(compare_pane),
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
+
         let sidebar_w = self.sidebar_width;
         let sidebar_panel = div()
             .size_full()
@@ -3686,7 +4035,7 @@ impl Render for ReaderView {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .child(content)
+                .child(split_view)
                 .into_any_element()
         } else {
             div()
@@ -3703,7 +4052,7 @@ impl Render for ReaderView {
                                 .size_range(px(180.0)..px(480.0))
                                 .child(sidebar_panel),
                         )
-                        .child(resizable_panel().child(content)),
+                        .child(resizable_panel().child(split_view)),
                 )
                 .into_any_element()
         };
@@ -3888,7 +4237,7 @@ impl Render for ReaderView {
 
         let mut status_left_line = if self.paginated_mode {
             format!(
-                "{status_left}  Â·  Page {}/{}",
+                "{status_left}  \u{00b7}  Page {}/{}",
                 (self.current_page + 1).min(self.total_pages.max(1)),
                 self.total_pages.max(1)
             )
@@ -3896,7 +4245,7 @@ impl Render for ReaderView {
             status_left
         };
         if !self.selection_status.is_empty() {
-            status_left_line = format!("{status_left_line}  Â·  {}", self.selection_status);
+            status_left_line = format!("{status_left_line}  \u{00b7}  {}", self.selection_status);
         }
 
         let total_secs = self.book.as_ref().map(|b| b.sections().len()).unwrap_or(0);
@@ -3905,7 +4254,7 @@ impl Render for ReaderView {
             move |pct: f32| {
                 let sec_num =
                     (((pct / 100.0) * total_secs as f32).floor() as usize + 1).min(total_secs);
-                format!("Sec {sec_num}/{total_secs} Â· {pct:.1}%")
+                format!("Sec {sec_num}/{total_secs} \u{00b7} {pct:.1}%")
             }
         });
         let scrubber_seek = std::sync::Arc::new({
@@ -3914,11 +4263,7 @@ impl Render for ReaderView {
                 view.update(cx, |v, cx| v.jump_to_percentage(pct, cx));
             }
         });
-        let accent_color: Hsla = if is_palette_dark(&self.theme, &palette) {
-            rgb(0x60a5fa).into()
-        } else {
-            rgb(0x2563eb).into()
-        };
+        let accent_color: Hsla = cx.theme().primary;
 
         let bottom_bar = v_flex()
             .w_full()
@@ -3953,7 +4298,7 @@ impl Render for ReaderView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .text_color(palette.muted)
                             .child(status_left_line),
                     )
@@ -3963,7 +4308,7 @@ impl Render for ReaderView {
                             .min_w_0()
                             .flex()
                             .justify_center()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .text_color(palette.muted)
                             .child(status_center),
                     )
@@ -3991,8 +4336,15 @@ impl Render for ReaderView {
                                     .ghost()
                                     .label(format!("{progress:.1}%"))
                                     .tooltip("Open command palette (Ctrl+K)")
-                                    .on_click(cx.listener(|v, _, _, cx| {
+                                    .on_click(cx.listener(|v, _, window, cx| {
                                         v.command_palette_open = !v.command_palette_open;
+                                        if v.command_palette_open {
+                                            v.command_palette_input
+                                                .focus_handle(cx)
+                                                .focus(window, cx);
+                                        } else {
+                                            v.focus_handle.focus(window, cx);
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -4010,6 +4362,37 @@ impl Render for ReaderView {
                             ),
                     ),
             );
+
+        let book_tabs_bar = if self.open_tabs.len() > 1 {
+            let mut tb = TabBar::new("book-tabs")
+                .small()
+                .w_full()
+                .bg(palette.surface)
+                .border_b_1()
+                .border_color(palette.border)
+                .selected_index(self.active_tab.min(self.open_tabs.len() - 1))
+                .on_click(cx.listener(|v, &idx, window, cx| {
+                    if idx < v.open_tabs.len() && idx != v.active_tab {
+                        v.active_tab = idx;
+                        let p = v.open_tabs[idx].path.clone();
+                        v.open_file(p, window, cx);
+                    }
+                }));
+            for (i, tab) in self.open_tabs.iter().enumerate() {
+                let close_btn = Button::new(("close-btab", i))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Close tab")
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.close_book_tab(i, window, cx);
+                    }));
+                tb = tb.child(Tab::new().label(truncate(&tab.title, 26)).suffix(close_btn));
+            }
+            tb.into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         let mut root = if self.zen_mode && !self.command_palette_open {
             v_flex()
@@ -4096,9 +4479,14 @@ impl Render for ReaderView {
                 .on_action(cx.listener(|v, _: &ToggleBookmark, window, cx| {
                     v.toggle_bookmark(window, cx);
                 }))
-                .on_action(cx.listener(|v, _: &ToggleCommandPalette, _, cx| {
+                .on_action(cx.listener(|v, _: &ToggleCommandPalette, window, cx| {
                     if !v.show_library {
                         v.command_palette_open = !v.command_palette_open;
+                        if v.command_palette_open {
+                            v.command_palette_input.focus_handle(cx).focus(window, cx);
+                        } else {
+                            v.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                     }
                 }))
@@ -4111,24 +4499,45 @@ impl Render for ReaderView {
                     v.sidebar_open = !v.sidebar_open;
                     cx.notify();
                 }))
+                .on_action(cx.listener(|v, _: &ToggleSplitPane, _, cx| {
+                    if !v.show_library {
+                        v.toggle_split_pane(cx);
+                    }
+                }))
                 .on_key_down(on_key)
                 .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                     view.handle_dropped_paths(paths, window, cx);
                 }))
                 .child(div().flex_1().size_full().overflow_hidden().child(body))
                 .child(
-                    div().absolute().top_2().right_3().child(
-                        Button::new("exit-zen")
-                            .ghost()
-                            .label("Exit Zen (Esc)")
-                            .on_click(cx.listener(|v, _, _, cx| v.toggle_zen_mode(cx))),
-                    ),
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_3()
+                        .rounded_md()
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .shadow_sm()
+                        .child(
+                            Button::new("exit-zen")
+                                .xsmall()
+                                .ghost()
+                                .label("Exit Zen (Esc)")
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_zen_mode(cx))),
+                        ),
                 )
                 .child(
                     div()
                         .absolute()
                         .bottom_2()
                         .right_4()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
                         .text_xs()
                         .text_color(palette.muted)
                         .child(format!("{progress:.0}%")),
@@ -4218,9 +4627,14 @@ impl Render for ReaderView {
                 .on_action(cx.listener(|v, _: &ToggleBookmark, window, cx| {
                     v.toggle_bookmark(window, cx);
                 }))
-                .on_action(cx.listener(|v, _: &ToggleCommandPalette, _, cx| {
+                .on_action(cx.listener(|v, _: &ToggleCommandPalette, window, cx| {
                     if !v.show_library {
                         v.command_palette_open = !v.command_palette_open;
+                        if v.command_palette_open {
+                            v.command_palette_input.focus_handle(cx).focus(window, cx);
+                        } else {
+                            v.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                     }
                 }))
@@ -4233,11 +4647,17 @@ impl Render for ReaderView {
                     v.sidebar_open = !v.sidebar_open;
                     cx.notify();
                 }))
+                .on_action(cx.listener(|v, _: &ToggleSplitPane, _, cx| {
+                    if !v.show_library {
+                        v.toggle_split_pane(cx);
+                    }
+                }))
                 .on_key_down(on_key)
                 .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                     view.handle_dropped_paths(paths, window, cx);
                 }))
                 .child(header)
+                .child(book_tabs_bar)
                 .child(find_bar)
                 .child(body)
                 .child(bottom_bar)
@@ -4348,7 +4768,7 @@ impl Render for ReaderView {
                 root = root.child(
                     div()
                         .absolute()
-                        .bottom(px(54.0))
+                        .bottom(rems(3.5))
                         .left_0()
                         .right_0()
                         .flex()
@@ -4391,8 +4811,8 @@ impl Render for ReaderView {
                             .absolute()
                             .top(px(px_y))
                             .left(px(px_x))
-                            .w(px(360.0))
-                            .max_h(px(220.0))
+                            .w(rems(22.5))
+                            .max_h(rems(14.0))
                             .p_3()
                             .gap_2()
                             .rounded_lg()
@@ -4438,6 +4858,7 @@ impl Render for ReaderView {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::Close)
+                                                    .tooltip("Close footnote")
                                                     .on_click(cx.listener(|v, _, _, cx| {
                                                         v.footnote_popover = None;
                                                         cx.notify();
@@ -4451,7 +4872,7 @@ impl Render for ReaderView {
                                     .flex_1()
                                     .overflow_y_scrollbar()
                                     .text_xs()
-                                    .line_height(px(18.0))
+                                    .line_height(rems(1.125))
                                     .child(fn_body),
                             ),
                     ),
@@ -4474,7 +4895,11 @@ impl Render for ReaderView {
                 .into_iter()
                 .enumerate()
                 .map(|(idx_row, (id, label, entry))| {
-                    let b = Button::new(id).label(label);
+                    let b = Button::new(id)
+                        .small()
+                        .w_full()
+                        .justify_start()
+                        .label(label);
                     let b = if idx_row == selected {
                         b.outline()
                     } else {
@@ -4499,8 +4924,9 @@ impl Render for ReaderView {
                     .pt(rems(4.5))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|v, _, _, cx| {
+                        cx.listener(|v, _, window, cx| {
                             v.command_palette_open = false;
+                            v.focus_handle.focus(window, cx);
                             cx.notify();
                         }),
                     )
@@ -4532,8 +4958,9 @@ impl Render for ReaderView {
                                             .ghost()
                                             .icon(IconName::Close)
                                             .tooltip("Close (Esc)")
-                                            .on_click(cx.listener(|v, _, _, cx| {
+                                            .on_click(cx.listener(|v, _, window, cx| {
                                                 v.command_palette_open = false;
+                                                v.focus_handle.focus(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -4544,32 +4971,23 @@ impl Render for ReaderView {
                                     .id("cp-list-scroll")
                                     .flex_1()
                                     .overflow_y_scrollbar()
-                                    .child(v_flex().gap_1().children(cp_items)),
+                                    .child(if cp_items.is_empty() {
+                                        empty_state(
+                                            IconName::Search,
+                                            "No matching commands",
+                                            "Try a chapter name, section number, percentage (e.g. 50%), or action.",
+                                            palette,
+                                        )
+                                    } else {
+                                        v_flex().gap_1().children(cp_items).into_any_element()
+                                    }),
                             ),
                     ),
             );
         }
 
         if let Some(busy) = &self.busy_message {
-            root = root.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .absolute()
-                    .bottom(rems(3.0))
-                    .right(rems(1.0))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_md()
-                    .text_xs()
-                    .text_color(palette.fg)
-                    .child(Spinner::new().small())
-                    .child(busy.clone()),
-            );
+            root = root.child(busy_toast(busy, palette));
         }
 
         root.into_any_element()
@@ -4583,7 +5001,7 @@ fn window_options() -> WindowOptions {
             size: size(px(1000.0), px(600.0)),
         })),
         window_min_size: Some(size(px(420.0), px(320.0))),
-        ..Default::default()
+        ..TitleBar::window_options()
     }
 }
 
@@ -4597,29 +5015,20 @@ fn main() {
 }
 
 fn run_app() {
+    dev_log::init();
     let _single_instance = single_instance::SingleInstance::new("com.svstark.eparna").ok();
     if let Some(ref inst) = _single_instance
         && !inst.is_single()
         && std::env::args().nth(1).is_none()
     {
+        dev_log!("another instance is already running; exiting");
         return;
     }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            cx.bind_keys([
-                KeyBinding::new("ctrl-o", OpenFile, Some("ReaderView")),
-                KeyBinding::new("ctrl-f", ToggleFindBar, Some("ReaderView")),
-                KeyBinding::new("ctrl-b", ToggleBookmark, Some("ReaderView")),
-                KeyBinding::new("ctrl-c", CopySelection, Some("ReaderView")),
-                KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("ReaderView")),
-                KeyBinding::new("ctrl-\\", ToggleSidebar, Some("ReaderView")),
-                KeyBinding::new("f11", ToggleFullscreen, Some("ReaderView")),
-                KeyBinding::new("f1", ShowShortcuts, Some("ReaderView")),
-                KeyBinding::new("r", ToggleRtl, Some("ReaderView")),
-                KeyBinding::new("z", ToggleZenMode, Some("ReaderView")),
-            ]);
+            actions::bind_default_keys(cx);
             let options = window_options();
             cx.spawn(async move |cx| {
                 cx.open_window(options, |window, cx| {

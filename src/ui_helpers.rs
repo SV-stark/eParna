@@ -28,6 +28,66 @@ pub const THEME_PRESETS: &[(&str, &str)] = &[
     ("Custom", "Custom"),
 ];
 
+#[derive(Clone, Copy)]
+pub struct ReadingProfile {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub theme: &'static str,
+    pub font_family: &'static str,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub max_width: f32,
+    pub hyphenation: bool,
+    pub bionic_reading: bool,
+}
+
+pub const READING_PROFILES: &[ReadingProfile] = &[
+    ReadingProfile {
+        id: "novel",
+        label: "Novel",
+        theme: "Sepia",
+        font_family: "serif",
+        font_size: 19.0,
+        line_height: 1.65,
+        max_width: 720.0,
+        hyphenation: true,
+        bionic_reading: false,
+    },
+    ReadingProfile {
+        id: "academic",
+        label: "Academic",
+        theme: "Light",
+        font_family: "sans-serif",
+        font_size: 16.0,
+        line_height: 1.5,
+        max_width: 880.0,
+        hyphenation: false,
+        bionic_reading: false,
+    },
+    ReadingProfile {
+        id: "night",
+        label: "Night",
+        theme: "OLED Black",
+        font_family: "sans-serif",
+        font_size: 18.0,
+        line_height: 1.6,
+        max_width: 760.0,
+        hyphenation: false,
+        bionic_reading: false,
+    },
+    ReadingProfile {
+        id: "speed",
+        label: "Focus",
+        theme: "Nord",
+        font_family: "sans-serif",
+        font_size: 18.0,
+        line_height: 1.5,
+        max_width: 680.0,
+        hyphenation: false,
+        bionic_reading: true,
+    },
+];
+
 pub fn highlight_swatch_color(color: &str) -> Hsla {
     match color {
         "green" => rgb(0x4caf50).into(),
@@ -55,6 +115,8 @@ pub fn highlight_dot(
         .clone();
     let is_focused = focus_handle.is_focused(window);
     let swatch = highlight_swatch_color(color);
+    let on_click = std::rc::Rc::new(on_click);
+    let on_key = on_click.clone();
     let mut outer = div()
         .id(id)
         .test_support()
@@ -73,7 +135,13 @@ pub fn highlight_dot(
         } else {
             gpui_kit::transparent_black()
         })
-        .on_click(on_click);
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            let k = ev.keystroke.key.as_str();
+            if k == "enter" || k == "space" || k == " " {
+                on_key(&ClickEvent::default(), window, cx);
+            }
+        })
+        .on_click(move |ev, window, cx| on_click(ev, window, cx));
     outer = outer.child(
         div()
             .w(rems(0.875))
@@ -102,6 +170,8 @@ pub fn theme_swatch(
         .read(cx)
         .clone();
     let is_focused = focus_handle.is_focused(window);
+    let on_click = std::rc::Rc::new(on_click);
+    let on_key = on_click.clone();
     v_flex()
         .id(id)
         .test_support()
@@ -129,7 +199,13 @@ pub fn theme_swatch(
                 s.border_color(swatch_palette.muted)
             }
         })
-        .on_click(on_click)
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            let k = ev.keystroke.key.as_str();
+            if k == "enter" || k == "space" || k == " " {
+                on_key(&ClickEvent::default(), window, cx);
+            }
+        })
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
         .child(
             h_flex()
                 .w_full()
@@ -336,19 +412,31 @@ pub fn cover_art(
     h: f32,
 ) -> AnyElement {
     match cover {
-        Some(uri) => div()
-            .w(px(w))
-            .h(px(h))
-            .rounded_md()
-            .border_1()
-            .border_color(palette.border)
-            .shadow_sm()
-            .overflow_hidden()
-            .child(TextView::html(
-                id,
-                format!("<img src=\"{uri}\" width=\"{w}\" height=\"{h}\"/>"),
-            ))
-            .into_any_element(),
+        Some(uri) => {
+            let child = if uri.starts_with("data:") {
+                TextView::html(
+                    id,
+                    format!("<img src=\"{uri}\" width=\"{w}\" height=\"{h}\"/>"),
+                )
+                .into_any_element()
+            } else {
+                img(std::path::PathBuf::from(uri))
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            };
+            div()
+                .w(px(w))
+                .h(px(h))
+                .rounded_md()
+                .border_1()
+                .border_color(palette.border)
+                .shadow_sm()
+                .overflow_hidden()
+                .child(child)
+                .into_any_element()
+        }
         None => {
             let fmt_label = if format.is_empty() {
                 "EBOOK".to_string()
@@ -470,7 +558,7 @@ pub fn grid_tile(
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_xs()
                                 .text_color(palette.muted)
                                 .child(format!("{pct:.0}%")),
                         ),
@@ -545,13 +633,34 @@ pub fn wide_tile(
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_xs()
                                 .text_color(palette.muted)
                                 .child(format!("{pct:.0}%")),
                         ),
                 )
                 .child(actions),
         )
+        .into_any_element()
+}
+
+pub fn busy_toast(message: &str, palette: ThemePalette) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .absolute()
+        .bottom(rems(3.0))
+        .right(rems(1.0))
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_md()
+        .text_xs()
+        .text_color(palette.fg)
+        .child(gpui_kit::component::spinner::Spinner::new().small())
+        .child(message.to_string())
         .into_any_element()
 }
 

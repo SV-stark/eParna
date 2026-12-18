@@ -85,6 +85,7 @@ impl ReaderView {
         let actions: &[(&str, &str)] = &[
             ("zen", "Action: Toggle Zen mode"),
             ("twopage", "Action: Toggle two-page spread"),
+            ("split", "Action: Toggle split-pane comparison"),
             ("tts", "Action: Toggle read aloud"),
             ("info", "Action: Book info & analytics"),
             ("citations", "Action: Academic citations"),
@@ -126,6 +127,7 @@ impl ReaderView {
             CpEntry::Action(act_id) => match act_id {
                 "zen" => self.toggle_zen_mode(cx),
                 "twopage" => self.toggle_two_page(cx),
+                "split" => self.toggle_split_pane(cx),
                 "tts" => self.toggle_tts(window, cx),
                 "info" => {
                     if let Some(body) = self.book_info_body() {
