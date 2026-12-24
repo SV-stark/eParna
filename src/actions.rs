@@ -29,15 +29,24 @@ gpui_kit::actions!(
     ]
 );
 
+/// Display label for the primary platform modifier key (`Cmd` on macOS, `Ctrl` elsewhere).
+pub const fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
+
 pub fn bind_default_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-o", OpenFile, Some("ReaderView")),
-        KeyBinding::new("ctrl-f", ToggleFindBar, Some("ReaderView")),
-        KeyBinding::new("ctrl-b", ToggleBookmark, Some("ReaderView")),
-        KeyBinding::new("ctrl-c", CopySelection, Some("ReaderView")),
-        KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("ReaderView")),
-        KeyBinding::new("ctrl-\\", ToggleSidebar, Some("ReaderView")),
-        KeyBinding::new("ctrl-shift-s", ToggleSplitPane, Some("ReaderView")),
+        KeyBinding::new("secondary-o", OpenFile, Some("ReaderView")),
+        KeyBinding::new("secondary-f", ToggleFindBar, Some("ReaderView")),
+        KeyBinding::new("secondary-b", ToggleBookmark, Some("ReaderView")),
+        KeyBinding::new("secondary-c", CopySelection, Some("ReaderView")),
+        KeyBinding::new("secondary-k", ToggleCommandPalette, Some("ReaderView")),
+        KeyBinding::new("secondary-\\", ToggleSidebar, Some("ReaderView")),
+        KeyBinding::new("secondary-shift-s", ToggleSplitPane, Some("ReaderView")),
         KeyBinding::new("f11", ToggleFullscreen, Some("ReaderView")),
         KeyBinding::new("f1", ShowShortcuts, Some("ReaderView")),
         KeyBinding::new("r", ToggleRtl, Some("ReaderView")),

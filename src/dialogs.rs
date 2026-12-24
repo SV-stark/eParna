@@ -74,7 +74,10 @@ pub fn open_image_dialog(
                 .child(
                     gpui_kit::component::text::TextView::html(
                         "modal-image",
-                        format!("<img src='{}' style='max-width:100%' />", src),
+                        format!(
+                            "<img src='{}' style='max-width:100%' />",
+                            src.replace('\'', "&#39;")
+                        ),
                     )
                     .scrollable(true),
                 )
@@ -427,6 +430,165 @@ pub fn open_quick_look_sheet<V: 'static>(
                         )
                     }),
             )
+    });
+}
+
+pub fn open_reading_stats_dialog<V: 'static>(
+    view: Entity<V>,
+    stats: crate::models::ReadingStats,
+    on_adjust_goal: impl Fn(&mut V, i32, &mut Context<V>) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let total_mins = stats.total_reading_secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    let time_str = if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    };
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let v_dec = view.clone();
+        let v_inc = view.clone();
+        let on_dec = on_adjust_goal.clone();
+        let on_inc = on_adjust_goal.clone();
+
+        let stat_card = |label: &'static str, value: String, cx: &App| {
+            v_flex()
+                .flex_1()
+                .min_w(rems(7.0))
+                .p_2p5()
+                .gap_0p5()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        };
+
+        let mut body = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(stat_card("Books", stats.total_books.to_string(), cx))
+                    .child(stat_card("Reading", stats.reading_count.to_string(), cx))
+                    .child(stat_card("Finished", stats.finished_count.to_string(), cx))
+                    .child(stat_card("Want", stats.want_count.to_string(), cx)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(stat_card("Total time", time_str.clone(), cx))
+                    .child(stat_card(
+                        "Annotations",
+                        stats.total_annotations.to_string(),
+                        cx,
+                    ))
+                    .child(stat_card(
+                        "Bookmarks",
+                        stats.total_bookmarks.to_string(),
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .p_2p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(format!("Daily reading goal: {} min", stats.daily_goal_mins)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("goal-dec")
+                                    .xsmall()
+                                    .outline()
+                                    .label("-10m")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        v_dec.update(cx, |v, cx| on_dec(v, -10, cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("goal-inc")
+                                    .xsmall()
+                                    .outline()
+                                    .label("+10m")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        v_inc.update(cx, |v, cx| on_inc(v, 10, cx));
+                                    }),
+                            ),
+                    ),
+            );
+
+        if !stats.top_books.is_empty() {
+            let mut top_col = v_flex().gap_1p5().child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("MOST READ"),
+            );
+            for (title, secs, pct) in &stats.top_books {
+                let b_mins = secs / 60;
+                top_col = top_col.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(crate::library::truncate(title, 44)),
+                        )
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{b_mins}m \u{00b7} {pct}%")),
+                        ),
+                );
+            }
+            body = body.child(top_col);
+        }
+
+        dialog
+            .title("Reading stats")
+            .w(window.rem_size() * 36.0)
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text("Close")
+                    .ok_variant(ButtonVariant::Secondary),
+            )
+            .child(body)
     });
 }
 

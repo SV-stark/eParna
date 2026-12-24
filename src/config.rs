@@ -15,10 +15,47 @@ pub fn load_library_index() -> ebook_rs::LibraryIndex {
         .unwrap_or_default()
 }
 
-/// Persist the [`ebook_rs::LibraryIndex`] to disk using gzip compression.
+/// Atomically write `bytes` to `path` by writing to a sibling `.tmp` file and
+/// renaming into place.
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("eparna_state")
+    );
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes)?;
+    // On Windows std::fs::rename replaces an existing target on modern NTFS,
+    // but remove first if rename fails due to target-exists on older filesystems.
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Persist the [`ebook_rs::LibraryIndex`] to disk atomically using gzip compression.
 pub fn save_library_index(index: &ebook_rs::LibraryIndex) {
-    if let Ok(bytes) = index.to_bytes() {
-        let _ = std::fs::write(library_index_path(), bytes);
+    let path = library_index_path();
+    match index.to_bytes() {
+        Ok(bytes) => {
+            if let Err(err) = atomic_write(&path, &bytes) {
+                eprintln!("Failed to save library index to {}: {err}", path.display());
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to serialize library index: {err}");
+        }
     }
 }
 
@@ -54,17 +91,8 @@ pub fn config_path() -> PathBuf {
 /// Location of the state file used before the app was renamed from ePustak,
 /// so existing libraries/settings can be migrated on first launch.
 pub fn legacy_config_path() -> Option<PathBuf> {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let p = PathBuf::from(appdata).join("ePustak").join("state.json");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(&home)
-            .join(".config")
-            .join("ePustak")
-            .join("state.json");
+    if let Some(base) = directories::BaseDirs::new() {
+        let p = base.config_dir().join("ePustak").join("state.json");
         if p.exists() {
             return Some(p);
         }
@@ -108,25 +136,8 @@ pub fn load_state() -> PersistedState {
 }
 
 pub fn save_state_to(path: &std::path::Path, state: &PersistedState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let s = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, s)?;
-    // On Windows std::fs::rename replaces an existing target on modern NTFS,
-    // but remove first if rename fails due to target-exists on older filesystems.
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
-        } else {
-            return Err(err);
-        }
-    }
-    Ok(())
+    atomic_write(path, s.as_bytes())
 }
 
 pub fn save_state(state: &PersistedState) {
@@ -163,7 +174,7 @@ mod tests {
         });
 
         save_state_to(&path, &state).expect("save_state_to should succeed");
-        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.with_file_name("state.json.tmp").exists());
 
         let loaded = load_state_from(&path, None);
         assert_eq!(loaded.recent.len(), 1);

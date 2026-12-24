@@ -184,13 +184,27 @@ impl SimpleSelector {
     }
 }
 
+fn strip_css_important(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 9 {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(before) = lower.strip_suffix("important") {
+            let before_trimmed = before.trim_end();
+            if let Some(bang_stripped) = before_trimmed.strip_suffix('!') {
+                return trimmed[..bang_stripped.len()].trim();
+            }
+        }
+    }
+    trimmed
+}
+
 fn parse_css_declarations(raw: &str) -> Vec<(String, String)> {
     raw.split(';')
         .filter_map(|decl| {
             let decl = decl.trim();
             let (k, v) = decl.split_once(':')?;
             let prop = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_end_matches("!important").trim();
+            let val = strip_css_important(v);
             if prop.is_empty() || val.is_empty() {
                 None
             } else {

@@ -173,6 +173,90 @@ fn default_sidebar_width() -> f32 {
     260.0
 }
 
+fn default_daily_goal_mins() -> u32 {
+    30
+}
+
+fn default_continuous_scroll() -> bool {
+    true
+}
+
+fn default_auto_scroll_speed() -> f32 {
+    40.0
+}
+
+/// Per-book display overrides saved when the user pins settings to a specific title.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BookDisplayOverride {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub margin: f32,
+    pub max_width: f32,
+    pub rtl_mode: bool,
+    pub paginated_mode: bool,
+    pub two_page: bool,
+}
+
+/// Aggregated reading statistics across the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadingStats {
+    pub total_books: usize,
+    pub reading_count: usize,
+    pub finished_count: usize,
+    pub want_count: usize,
+    pub total_reading_secs: u64,
+    pub total_annotations: usize,
+    pub total_bookmarks: usize,
+    pub daily_goal_mins: u32,
+    pub top_books: Vec<(String, u64, u32)>, // (title, secs, pct)
+}
+
+pub fn compute_reading_stats(state: &PersistedState) -> ReadingStats {
+    let total_books = state.recent.len();
+    let finished_count = state
+        .recent
+        .iter()
+        .filter(|r| r.status == "finished" || (r.total > 0 && r.section + 1 >= r.total))
+        .count();
+    let want_count = state.recent.iter().filter(|r| r.status == "want").count();
+    let reading_count = total_books.saturating_sub(finished_count + want_count);
+    let total_annotations = state.annotations.values().map(Vec::len).sum();
+    let total_bookmarks = state.bookmarks.values().map(Vec::len).sum();
+    let mut top_books: Vec<(String, u64, u32)> = state
+        .recent
+        .iter()
+        .filter(|r| r.reading_time_secs > 0)
+        .map(|r| {
+            let title = if r.title.trim().is_empty() {
+                r.path.clone()
+            } else {
+                r.title.clone()
+            };
+            let pct = if r.total > 0 {
+                (((r.section.saturating_add(1)) as f32 / r.total as f32) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32
+            } else {
+                0
+            };
+            (title, r.reading_time_secs, pct)
+        })
+        .collect();
+    top_books.sort_by_key(|a| std::cmp::Reverse(a.1));
+    top_books.truncate(5);
+    ReadingStats {
+        total_books,
+        reading_count,
+        finished_count,
+        want_count,
+        total_reading_secs: state.total_reading_secs,
+        total_annotations,
+        total_bookmarks,
+        daily_goal_mins: state.daily_goal_mins.max(5),
+        top_books,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
@@ -221,6 +305,21 @@ pub struct PersistedState {
     /// Whether automatic soft hyphenation is enabled.
     #[serde(default)]
     pub hyphenation: bool,
+    /// Daily reading goal in minutes.
+    #[serde(default = "default_daily_goal_mins")]
+    pub daily_goal_mins: u32,
+    /// Automatically cross chapter boundaries when scrolling past top/bottom.
+    #[serde(default = "default_continuous_scroll")]
+    pub continuous_scroll: bool,
+    /// Auto-scroll speed in logical pixels per second.
+    #[serde(default = "default_auto_scroll_speed")]
+    pub auto_scroll_speed: f32,
+    /// Preferred OS TTS voice name (empty = system default).
+    #[serde(default)]
+    pub tts_voice_name: String,
+    /// Per-book display overrides keyed by book path.
+    #[serde(default)]
+    pub per_book_overrides: HashMap<String, BookDisplayOverride>,
 }
 
 impl Default for PersistedState {
@@ -250,11 +349,17 @@ impl Default for PersistedState {
             bionic_reading: false,
             paginated_mode: false,
             hyphenation: false,
+            daily_goal_mins: 30,
+            continuous_scroll: true,
+            auto_scroll_speed: 40.0,
+            tts_voice_name: String::new(),
+            per_book_overrides: HashMap::new(),
         }
     }
 }
 
-/// Relink a missing recent book to a new path on disk, migrating its annotations and bookmarks.
+/// Relink a missing recent book to a new path on disk, migrating and merging
+/// its annotations and bookmarks.
 pub fn relink_recent_book(state: &mut PersistedState, old_path: &str, new_path: String) -> bool {
     let Some(entry) = state.recent.iter_mut().find(|r| r.path == old_path) else {
         return false;
@@ -262,10 +367,20 @@ pub fn relink_recent_book(state: &mut PersistedState, old_path: &str, new_path: 
     entry.path = new_path.clone();
     if old_path != new_path {
         if let Some(anns) = state.annotations.remove(old_path) {
-            state.annotations.entry(new_path.clone()).or_insert(anns);
+            state
+                .annotations
+                .entry(new_path.clone())
+                .or_default()
+                .extend(anns);
         }
         if let Some(bms) = state.bookmarks.remove(old_path) {
-            state.bookmarks.entry(new_path).or_insert(bms);
+            let target = state.bookmarks.entry(new_path).or_default();
+            for b in bms {
+                if !target.contains(&b) {
+                    target.push(b);
+                }
+            }
+            target.sort_unstable();
         }
     }
     true
@@ -304,6 +419,13 @@ impl TocItem {
     }
 }
 
+fn path_matches_suffix(haystack: &str, needle: &str) -> bool {
+    haystack == needle
+        || haystack
+            .strip_suffix(needle)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
 pub fn href_to_index(book: &ebook_rs::Book, href: &str) -> Option<usize> {
     let path = href.split('#').next().unwrap_or(href).trim();
     if path.is_empty() {
@@ -312,8 +434,8 @@ pub fn href_to_index(book: &ebook_rs::Book, href: &str) -> Option<usize> {
     book.sections().iter().position(|s| {
         s.full_path == path
             || s.href == path
-            || s.full_path.ends_with(path)
-            || (!s.href.is_empty() && path.ends_with(&s.href))
+            || path_matches_suffix(&s.full_path, path)
+            || (!s.href.is_empty() && path_matches_suffix(path, &s.href))
     })
 }
 
@@ -431,6 +553,7 @@ mod tests {
         assert_eq!(href_to_index(&book, "ch1.xhtml"), Some(0));
         assert_eq!(href_to_index(&book, "ch1.xhtml#sub1"), Some(0));
         assert_eq!(href_to_index(&book, "OEBPS/ch2.xhtml#sec"), Some(1));
+        assert_eq!(href_to_index(&book, "1.xhtml"), None);
     }
 
     #[test]
@@ -471,6 +594,28 @@ mod tests {
         assert!(!state.annotations.contains_key("/old/book.epub"));
         assert_eq!(state.annotations["/new/book.epub"].len(), 1);
         assert_eq!(state.bookmarks["/new/book.epub"], vec![1, 3]);
+
+        // Merging into a destination that already has annotations/bookmarks preserves both.
+        state.recent.push(RecentBook {
+            path: "/dup/book.epub".into(),
+            ..Default::default()
+        });
+        state.annotations.insert(
+            "/dup/book.epub".into(),
+            vec![Annotation {
+                quote: "dup".into(),
+                ..Default::default()
+            }],
+        );
+        state.bookmarks.insert("/dup/book.epub".into(), vec![2, 3]);
+        assert!(relink_recent_book(
+            &mut state,
+            "/dup/book.epub",
+            "/new/book.epub".into()
+        ));
+        assert_eq!(state.annotations["/new/book.epub"].len(), 2);
+        assert_eq!(state.bookmarks["/new/book.epub"], vec![1, 2, 3]);
+
         assert!(!relink_recent_book(
             &mut state,
             "/missing.epub",
@@ -478,5 +623,11 @@ mod tests {
         ));
         assert_eq!(state.sidebar_width, 260.0);
         assert!(!state.sidebar_open);
+
+        let stats = compute_reading_stats(&state);
+        assert_eq!(stats.total_books, 2);
+        assert_eq!(stats.total_annotations, 2);
+        assert_eq!(stats.total_bookmarks, 3);
+        assert_eq!(stats.daily_goal_mins, 30);
     }
 }

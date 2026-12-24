@@ -130,6 +130,17 @@ impl ReaderView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("lib-stats")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .label("Stats")
+                                    .tooltip("Reading stats & daily goal")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.show_reading_stats_modal(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("lib-theme-toggle")
                                     .xsmall()
                                     .ghost()
@@ -351,7 +362,6 @@ impl ReaderView {
 
         let filtered = self.filtered_recent_books(&q);
         let shown = filtered.len();
-        let selected_path = self.library_selected_path.clone();
         if is_list_view {
             // ---- Virtualized List View Layout -----------------------------------
             if shown > 0 {
@@ -371,7 +381,7 @@ impl ReaderView {
                                 let id = format!("list-bk-{:x}", simple_hash(&r.path));
                                 let pct = book_pct(r);
                                 let is_selected = sel_p.as_deref() == Some(r.path.as_str());
-                                let is_missing = !std::path::Path::new(&r.path).exists();
+                                let is_missing = view_ent.missing_paths.contains(&r.path);
                                 let on_open_book = {
                                     let p = r.path.clone();
                                     let book_c = r.clone();
@@ -556,6 +566,9 @@ impl ReaderView {
                                                                         new_str,
                                                                     ) {
                                                                         view.save_state();
+                                                                        view.refresh_missing_paths(
+                                                                            cx,
+                                                                        );
                                                                         notify_simple(
                                                                             window,
                                                                             cx,
@@ -594,7 +607,12 @@ impl ReaderView {
                                             ),
                                     )
                                     .context_menu(move |menu, _, _| {
-                                        book_context_menu(menu, menu_book.clone(), menu_ent.clone())
+                                        book_context_menu(
+                                            menu,
+                                            menu_book.clone(),
+                                            is_missing,
+                                            menu_ent.clone(),
+                                        )
                                     });
                                 div().pb_2().child(row_card)
                             })
@@ -628,7 +646,7 @@ impl ReaderView {
                                     let id = format!("grid-bk-{:x}", simple_hash(&r.path));
                                     let pct = book_pct(r);
                                     let is_selected = sel_p.as_deref() == Some(r.path.as_str());
-                                    let is_missing = !std::path::Path::new(&r.path).exists();
+                                    let is_missing = view_ent.missing_paths.contains(&r.path);
                                     let on_open_book = {
                                         let p = r.path.clone();
                                         let book_c = r.clone();
@@ -705,6 +723,7 @@ impl ReaderView {
                                                                 new_str,
                                                             ) {
                                                                 view.save_state();
+                                                                view.refresh_missing_paths(cx);
                                                                 notify_simple(
                                                                     window,
                                                                     cx,
@@ -776,6 +795,7 @@ impl ReaderView {
                                             book_context_menu(
                                                 menu,
                                                 menu_book.clone(),
+                                                is_missing,
                                                 menu_ent.clone(),
                                             )
                                         });
@@ -790,7 +810,6 @@ impl ReaderView {
                 scroll_body = scroll_body.child(div().w_full().h(px(grid_h)).child(vgrid));
             }
         }
-        let _ = selected_path;
 
         if shown == 0 {
             if self.state.recent.is_empty() {
@@ -960,7 +979,7 @@ impl ReaderView {
                         .child(self.opds_status.clone()),
                 );
             }
-            for (title, href) in self.opds_entries.clone() {
+            for (opds_i, (title, href)) in self.opds_entries.clone().into_iter().enumerate() {
                 let href2 = href.clone();
                 let title_name = title.clone();
                 let on_open_entry = cx.listener(move |view, _ev, window, cx| {
@@ -975,6 +994,25 @@ impl ReaderView {
                         .chars()
                         .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
                         .collect::<String>();
+                    let stem = if clean_title.is_empty() {
+                        "opds_book".to_string()
+                    } else {
+                        clean_title
+                    };
+                    let url_ext = href
+                        .split('?')
+                        .next()
+                        .unwrap_or(&href)
+                        .rsplit('.')
+                        .next()
+                        .map(|e| e.to_ascii_lowercase())
+                        .filter(|e| {
+                            matches!(
+                                e.as_str(),
+                                "epub" | "pdf" | "mobi" | "azw3" | "fb2" | "cbz" | "txt"
+                            )
+                        })
+                        .unwrap_or_else(|| "epub".to_string());
                     let bg = cx.background_executor().clone();
                     cx.spawn_in(window, async move |view, cx| {
                         let dl_res = bg
@@ -982,7 +1020,7 @@ impl ReaderView {
                                 let bytes = download_opds_book(&href)?;
                                 let hash = simple_hash(&href);
                                 let tmp =
-                                    std::env::temp_dir().join(format!("{clean_title}_{hash}.epub"));
+                                    std::env::temp_dir().join(format!("{stem}_{hash}.{url_ext}"));
                                 std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
                                 Ok::<PathBuf, String>(tmp)
                             })
@@ -1006,7 +1044,7 @@ impl ReaderView {
                     .detach();
                 });
                 opds_card = opds_card.child(
-                    Button::new(format!("opds-{:x}", simple_hash(&href)))
+                    Button::new(format!("opds-{opds_i}-{:x}", simple_hash(&href)))
                         .small()
                         .ghost()
                         .icon(IconName::BookOpen)
@@ -1071,7 +1109,7 @@ impl ReaderView {
                     "enter" => {
                         let target = cur_ix.unwrap_or(0);
                         let book = items[target].clone();
-                        if std::path::Path::new(&book.path).exists() {
+                        if !view.missing_paths.contains(&book.path) {
                             view.open_file(PathBuf::from(book.path), window, cx);
                         } else {
                             view.open_quick_look(book, window, cx);
@@ -1104,9 +1142,9 @@ impl ReaderView {
 fn book_context_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     book: RecentBook,
+    is_missing: bool,
     view: Entity<ReaderView>,
 ) -> gpui_kit::component::menu::PopupMenu {
-    let is_missing = !std::path::Path::new(&book.path).exists();
     let p_open = book.path.clone();
     let b_ql = book.clone();
     let p_fav = book.path.clone();
@@ -1127,6 +1165,7 @@ fn book_context_menu(
                     v_open.update(cx, |v, cx| {
                         if relink_recent_book(&mut v.state, &p_open, new_str) {
                             v.save_state();
+                            v.refresh_missing_paths(cx);
                             notify_simple(
                                 window,
                                 cx,

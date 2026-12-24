@@ -72,9 +72,7 @@ impl ReaderView {
                                 .justify_start()
                                 .label(label.clone())
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.current = idx;
-                                    view.load_current(cx);
-                                    cx.notify();
+                                    view.jump(idx, cx);
                                 })),
                         );
                         if !breadcrumb.is_empty() {
@@ -206,7 +204,10 @@ impl ReaderView {
                     v = v.child(empty_state(
                         IconName::Star,
                         "No bookmarks yet",
-                        "Press Ctrl+B or click above to bookmark this section.",
+                        &format!(
+                            "Press {}+B or click above to bookmark this section.",
+                            crate::actions::mod_key()
+                        ),
                         palette,
                     ));
                 } else {
@@ -351,6 +352,9 @@ impl ReaderView {
                             "Note"
                         };
                         let on_remove = cx.listener(move |view, _ev, _w, cx| {
+                            if i >= view.annotations.len() {
+                                return;
+                            }
                             view.annotations.remove(i);
                             if let Some(path) = &view.book_path {
                                 let key = path.to_string_lossy().to_string();
@@ -412,9 +416,7 @@ impl ReaderView {
                                         .justify_start()
                                         .label(summary)
                                         .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.current = sec;
-                                            view.load_current(cx);
-                                            cx.notify();
+                                            view.jump(sec, cx);
                                         })),
                                 ),
                         );
@@ -512,9 +514,7 @@ impl ReaderView {
                                 .justify_start()
                                 .label(format!("Sec {}: {}", sec + 1, snippet))
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.current = sec;
-                                    view.load_current(cx);
-                                    cx.notify();
+                                    view.jump(sec, cx);
                                 })),
                         );
                     }

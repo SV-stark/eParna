@@ -65,13 +65,13 @@ pub fn open_book_path(path: &Path) -> Result<ebook_rs::Book, ebook_rs::EbookErro
         .is_some_and(|e| e.eq_ignore_ascii_case("epub") || e.eq_ignore_ascii_case("kepub"));
     if is_epub
         && path.is_file()
-        && let Ok(book) = ebook_rs::Book::options().lazy(true).open_file(path)
+        && let Ok(book) = ebook_rs::Book::options().enable_lazy().open_file(path)
     {
         return Ok(book);
     }
     let use_mmap =
         path.is_file() && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 16 * 1024 * 1024;
-    if use_mmap && let Ok(book) = ebook_rs::Book::options().mmap(true).open_file(path) {
+    if use_mmap && let Ok(book) = ebook_rs::Book::options().enable_mmap().open_file(path) {
         return Ok(book);
     }
     ebook_rs::Book::options().open_file(path)
@@ -112,15 +112,28 @@ pub fn index_book_into(index: &mut ebook_rs::LibraryIndex, path: &Path, book: &e
     index.index_book(key, path_str, book, file_size, modified_unix_ms);
 }
 
+fn normalize_path_key(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 pub fn scan_folder_with_index(
     folder: PathBuf,
     existing_paths: HashSet<String>,
     mut existing_hashes: HashSet<String>,
     index: &mut ebook_rs::LibraryIndex,
 ) -> Vec<RecentBook> {
+    let existing_normalized: HashSet<String> = existing_paths
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .collect();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut found = Vec::new();
     let mut stack = vec![folder];
     while let Some(dir) = stack.pop() {
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(canon) {
+            continue;
+        }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -147,7 +160,7 @@ pub fn scan_folder_with_index(
     let mut scanned = Vec::new();
     for p in found {
         let key = p.to_string_lossy().to_string();
-        if existing_paths.contains(&key) {
+        if existing_normalized.contains(&normalize_path_key(&key)) {
             continue;
         }
         let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
@@ -157,14 +170,13 @@ pub fn scan_folder_with_index(
             .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
         let book_res = if file_size > 32 * 1024 * 1024 && is_epub {
             ebook_rs::Book::options()
-                .lazy(true)
+                .enable_lazy()
                 .open_file(&p)
                 .or_else(|_| open_book_path(&p))
         } else {
             open_book_path(&p)
         };
         if let Ok(book) = book_res {
-            index_book_into(index, &p, &book);
             let content_hash = if file_size <= 32 * 1024 * 1024 {
                 book.fingerprint().content_hash
             } else {
@@ -173,6 +185,7 @@ pub fn scan_folder_with_index(
             if !content_hash.is_empty() && !existing_hashes.insert(content_hash.clone()) {
                 continue;
             }
+            index_book_into(index, &p, &book);
             let title = book.metadata().title.clone();
             let author = book.metadata().creator().to_string();
             let format = detect_format_label(&p);
@@ -203,7 +216,10 @@ pub fn scan_folder_with_index(
 pub fn merge_scanned_books(recent: &mut Vec<RecentBook>, scanned: Vec<RecentBook>) -> usize {
     let mut added = 0usize;
     for book in scanned {
-        let dup_path = recent.iter().any(|r| r.path == book.path);
+        let book_key = normalize_path_key(&book.path);
+        let dup_path = recent
+            .iter()
+            .any(|r| normalize_path_key(&r.path) == book_key);
         let dup_hash = !book.content_hash.is_empty()
             && recent
                 .iter()
@@ -221,7 +237,9 @@ pub fn book_pct(r: &RecentBook) -> f32 {
     if r.total == 0 {
         0.0
     } else {
-        ((r.section + 1) as f32 / r.total as f32 * 100.0).round()
+        (((r.section.saturating_add(1)) as f32 / r.total as f32) * 100.0)
+            .round()
+            .clamp(0.0, 100.0)
     }
 }
 
@@ -308,6 +326,26 @@ mod tests {
         };
         assert_eq!(book_pct(&r), 50.0);
         assert_eq!(book_pct(&RecentBook::default()), 0.0);
+
+        let stale = RecentBook {
+            section: 25,
+            total: 10,
+            ..Default::default()
+        };
+        assert_eq!(book_pct(&stale), 100.0);
+
+        let mut win_recent = vec![RecentBook {
+            path: r"C:\books\demo.epub".into(),
+            ..Default::default()
+        }];
+        let added = merge_scanned_books(
+            &mut win_recent,
+            vec![RecentBook {
+                path: "C:/books/demo.epub".into(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(added, 0);
 
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 5), "hell\u{2026}");

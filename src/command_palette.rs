@@ -12,17 +12,22 @@ pub(crate) enum CpEntry {
 
 impl ReaderView {
     pub(crate) fn command_palette_entries(&self, cp_q: &str) -> Vec<(String, String, CpEntry)> {
+        let cp_q = cp_q.trim().to_ascii_lowercase();
+        let cp_q = cp_q.as_str();
         let mut out = Vec::new();
         if let Some(book) = &self.book {
             let total = book.sections().len();
             if total > 0 {
                 if cp_q.ends_with('%') {
-                    if let Ok(pct) = cp_q.trim_end_matches('%').trim().parse::<f32>() {
-                        let idx = ((pct / 100.0) * (total as f32)).round() as usize;
+                    if let Ok(pct) = cp_q.trim_end_matches('%').trim().parse::<f32>()
+                        && pct.is_finite()
+                    {
+                        let pct = pct.clamp(0.0, 100.0);
+                        let idx = ((pct / 100.0) * (total - 1) as f32).round() as usize;
                         out.push((
                             "cp-jump-pct".into(),
-                            format!("Go to {pct:.0}% (section {})", idx.min(total - 1) + 1),
-                            CpEntry::Jump(idx.min(total - 1)),
+                            format!("Go to {pct:.0}% (section {})", idx + 1),
+                            CpEntry::Jump(idx),
                         ));
                     }
                 } else if let Ok(n) = cp_q.parse::<usize>()
@@ -37,30 +42,40 @@ impl ReaderView {
                 }
             }
         }
+        let max_total = 14usize;
+        let is_empty = cp_q.is_empty();
+        let lm_cap = if is_empty { 3 } else { max_total };
+        let toc_cap = if is_empty { 4 } else { max_total };
+        let theme_cap = if is_empty { 3 } else { max_total };
+        let mut lm_added = 0usize;
         for (i, lm) in self.landmarks.iter().enumerate() {
-            if out.len() >= 14 {
+            if out.len() >= max_total || lm_added >= lm_cap {
                 break;
             }
-            if cp_q.is_empty() || lm.label.to_ascii_lowercase().contains(cp_q) {
+            if is_empty || lm.label.to_ascii_lowercase().contains(cp_q) {
                 out.push((
                     format!("cp-lm-{i}"),
                     format!("Landmark: {}", truncate(&lm.label, 48)),
                     CpEntry::Jump(lm.section_index),
                 ));
+                lm_added += 1;
             }
         }
+        let mut toc_added = 0usize;
         for (i, item) in self.toc_items.iter().enumerate() {
-            if out.len() >= 14 {
+            if out.len() >= max_total || toc_added >= toc_cap {
                 break;
             }
-            if cp_q.is_empty() || item.label.to_ascii_lowercase().contains(cp_q) {
+            if is_empty || item.label.to_ascii_lowercase().contains(cp_q) {
                 out.push((
                     format!("cp-toc-{i}"),
                     format!("Chapter: {}", truncate(&item.label, 48)),
                     CpEntry::TocJump(i, item.section_index),
                 ));
+                toc_added += 1;
             }
         }
+        let mut theme_added = 0usize;
         for t in [
             "Light",
             "Sepia",
@@ -71,15 +86,16 @@ impl ReaderView {
             "Solarized Dark",
             "E-Ink",
         ] {
-            if out.len() >= 14 {
+            if out.len() >= max_total || theme_added >= theme_cap {
                 break;
             }
-            if cp_q.is_empty() || format!("theme {t}").to_ascii_lowercase().contains(cp_q) {
+            if is_empty || format!("theme {t}").to_ascii_lowercase().contains(cp_q) {
                 out.push((
                     format!("cp-th-{t}"),
                     format!("Theme: {t}"),
                     CpEntry::Theme(t.to_string()),
                 ));
+                theme_added += 1;
             }
         }
         let actions: &[(&str, &str)] = &[
@@ -95,10 +111,10 @@ impl ReaderView {
             ("library", "Action: Back to library"),
         ];
         for &(act_id, act_label) in actions {
-            if out.len() >= 14 {
+            if out.len() >= max_total {
                 break;
             }
-            if cp_q.is_empty() || act_label.to_ascii_lowercase().contains(cp_q) {
+            if is_empty || act_label.to_ascii_lowercase().contains(cp_q) {
                 out.push((
                     format!("cp-act-{act_id}"),
                     act_label.to_string(),

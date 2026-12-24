@@ -13,15 +13,44 @@ pub fn sanitize_filename(title: &str) -> String {
             }
         })
         .collect();
-    let trimmed = s.trim();
+    let trimmed = s.trim().trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
-        "ebook".to_string()
+        return "ebook".to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("{trimmed}_")
     } else {
         trimmed.to_string()
     }
 }
 
-/// Export `book` to the format implied by `path`'s extension using `ebook-rs` 0.21.0
+/// Export `book` to the format implied by `path`'s extension using `ebook-rs`
 /// multi-format codecs, WebPub manifest (`.webpub.json`), or RAG chunks JSON for `.json`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn export_book_bytes(
@@ -33,7 +62,7 @@ pub fn export_book_bytes(
 
 /// Build default [`ebook_rs::ConversionOptions`] for UI book exports.
 pub fn default_export_options() -> ebook_rs::ConversionOptions {
-    ebook_rs::ConversionOptions::new().with_optimize_epub(true)
+    ebook_rs::ConversionOptions::new().with_optimize_epub()
 }
 
 /// Build default [`ebook_rs::TransformPipeline`] for UI book exports.
@@ -45,13 +74,11 @@ pub fn default_export_pipeline() -> ebook_rs::TransformPipeline {
     pipeline
 }
 
-/// Export `book` to the format implied by `path`'s extension with custom
-/// [`ebook_rs::ConversionOptions`].
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn export_book_bytes_with_options(
+fn export_book_bytes_inner(
     book: &ebook_rs::Book,
     path: &Path,
     options: &ebook_rs::ConversionOptions,
+    pipeline: Option<&ebook_rs::TransformPipeline>,
 ) -> Result<Vec<u8>, ebook_rs::EbookError> {
     let lower_name = path
         .file_name()
@@ -59,7 +86,10 @@ pub fn export_book_bytes_with_options(
         .unwrap_or("")
         .to_ascii_lowercase();
     if lower_name.ends_with(".kepub.epub") {
-        return book.export_format_bytes_with_options("kepub", options);
+        return match pipeline {
+            Some(p) => book.export_format_bytes_with_pipeline("kepub", options, p),
+            None => book.export_format_bytes_with_options("kepub", options),
+        };
     }
     if lower_name.ends_with(".webpub.json") {
         return book
@@ -77,7 +107,21 @@ pub fn export_book_bytes_with_options(
         return serde_json::to_vec_pretty(&chunks)
             .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to serialize RAG JSON: {e}")));
     }
-    book.export_format_bytes_with_options(&ext, options)
+    match pipeline {
+        Some(p) => book.export_format_bytes_with_pipeline(&ext, options, p),
+        None => book.export_format_bytes_with_options(&ext, options),
+    }
+}
+
+/// Export `book` to the format implied by `path`'s extension with custom
+/// [`ebook_rs::ConversionOptions`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn export_book_bytes_with_options(
+    book: &ebook_rs::Book,
+    path: &Path,
+    options: &ebook_rs::ConversionOptions,
+) -> Result<Vec<u8>, ebook_rs::EbookError> {
+    export_book_bytes_inner(book, path, options, None)
 }
 
 /// Export `book` to the format implied by `path`'s extension after running a custom
@@ -89,31 +133,7 @@ pub fn export_book_bytes_with_pipeline(
     options: &ebook_rs::ConversionOptions,
     pipeline: &ebook_rs::TransformPipeline,
 ) -> Result<Vec<u8>, ebook_rs::EbookError> {
-    let lower_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if lower_name.ends_with(".kepub.epub") {
-        return book.export_format_bytes_with_pipeline("kepub", options, pipeline);
-    }
-    if lower_name.ends_with(".webpub.json") {
-        return book
-            .to_webpub_json()
-            .map(|s| s.into_bytes())
-            .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to export WebPub JSON: {e}")));
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "json" {
-        let chunks = book.to_rag_chunks(&ebook_rs::RagChunkConfig::default());
-        return serde_json::to_vec_pretty(&chunks)
-            .map_err(|e| ebook_rs::EbookError::Io(format!("Failed to serialize RAG JSON: {e}")));
-    }
-    book.export_format_bytes_with_pipeline(&ext, options, pipeline)
+    export_book_bytes_inner(book, path, options, Some(pipeline))
 }
 
 /// Extract and format recurring entities, characters, and key terms via offline X-Ray.
@@ -185,7 +205,7 @@ pub fn format_annotations_w3c_json(
         };
         let quote_trimmed = a.quote.trim();
         let cfi = if !quote_trimmed.is_empty()
-            && let Ok(sec) = book.get_section(a.section)
+            && let Ok(sec) = book.section(a.section)
             && let Some(byte_pos) = sec.plain_text.find(quote_trimmed)
         {
             let start_char = sec.plain_text[..byte_pos].chars().count();
@@ -214,9 +234,9 @@ pub fn format_annotations_w3c_json(
             (!hash.is_empty()).then(|| format!("urn:book:{hash}"))
         });
     if let Some(src) = source_iri {
-        mgr.to_w3c_json_with_source(&src)
+        mgr.to_w3c_json_with_source(&src).map_err(|e| e.to_string())
     } else {
-        mgr.to_w3c_json()
+        mgr.to_w3c_json().map_err(|e| e.to_string())
     }
 }
 
@@ -256,10 +276,12 @@ pub fn build_sync_state(state: &PersistedState) -> ebook_rs::SyncState {
             .get(path)
             .cloned()
             .unwrap_or_else(|| path.clone());
-        for (idx, a) in anns.iter().enumerate() {
+        for a in anns {
             let updated_at_ms = a.created.parse::<u64>().unwrap_or(0).saturating_mul(1000);
+            let content_hash =
+                crate::library::simple_hash(&format!("{}\0{}\0{}", a.created, a.quote, a.note));
             sync.upsert_annotation(ebook_rs::SyncedAnnotation {
-                id: format!("{book_id}:{}:{idx}", a.section),
+                id: format!("{book_id}:{}:{content_hash:x}", a.section),
                 book_id: book_id.clone(),
                 cfi: format!("epubcfi(/6/{}!/4/2/1:0)", (a.section + 1) * 2),
                 quote: a.quote.clone(),
@@ -521,7 +543,7 @@ pub fn format_book_info(
         }
     }
 
-    if let Ok(sec) = book.get_section(current_section) {
+    if let Ok(sec) = book.section(current_section) {
         if let (Some(w), Some(h)) = (sec.viewport_width, sec.viewport_height) {
             out.push_str(&format!("Page size: {:.0} × {:.0} pt\n", w, h));
         }
@@ -664,6 +686,8 @@ mod tests {
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("Hello: World/1?"), "Hello_ World_1_");
         assert_eq!(sanitize_filename("   "), "ebook");
+        assert_eq!(sanitize_filename("CON"), "CON_");
+        assert_eq!(sanitize_filename("nul"), "nul_");
     }
 
     #[test]
@@ -793,7 +817,7 @@ mod tests {
             .with_title("Custom Export Title")
             .with_author("Custom Export Author")
             .with_pdf_page_size(595.0, 842.0)
-            .with_optimize_epub(true);
+            .with_optimize_epub();
 
         let pdf_bytes = export_book_bytes_with_options(&book, Path::new("out.pdf"), &opts)
             .expect("export pdf with options");
@@ -843,7 +867,7 @@ mod tests {
     fn test_sync_state_crdt_merge_and_cfi_range() {
         let epub = ebook_rs::sample_builder::generate_sample_epub().expect("sample epub");
         let book = ebook_rs::Book::from_bytes(&epub).expect("parse sample epub");
-        let sec0 = book.get_section(0).expect("section 0");
+        let sec0 = book.section(0).expect("section 0");
         let phrase = sec0
             .plain_text
             .split_whitespace()

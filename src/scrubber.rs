@@ -95,7 +95,11 @@ impl Element for ProgressScrubber {
             border_style: BorderStyle::default(),
         });
 
-        let frac = (self.progress / 100.0).clamp(0.0, 1.0);
+        let frac = if self.progress.is_finite() {
+            (self.progress / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let fill_w = bounds.size.width * frac;
         if fill_w > px(0.5) {
             window.paint_quad(PaintQuad {
@@ -153,7 +157,12 @@ impl Element for ProgressScrubber {
             let pad_y = px(4.0);
             let pill_w = shaped.width + pad_x * 2.0;
             let pill_h = px(22.0);
-            let hx = bounds.left() + bounds.size.width * (hp / 100.0).clamp(0.0, 1.0);
+            let safe_hp = if hp.is_finite() {
+                (hp / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let hx = bounds.left() + bounds.size.width * safe_hp;
             let pill_x = (hx - pill_w * 0.5)
                 .clamp(bounds.left(), (bounds.right() - pill_w).max(bounds.left()));
             let pill_y = bounds.top() - pill_h - px(6.0);

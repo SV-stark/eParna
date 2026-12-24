@@ -57,9 +57,8 @@ mod inner {
             .unwrap_or(0.0);
         let line = format!("[{elapsed:8.3}s] [{level}] {msg}");
         eprintln!("{line}");
-        if let Some(lock) = LOG_FILE.get()
-            && let Ok(mut f) = lock.lock()
-        {
+        if let Some(lock) = LOG_FILE.get() {
+            let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = writeln!(f, "{line}");
             let _ = f.flush();
         }

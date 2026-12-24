@@ -6,6 +6,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+### Added
+- **Seamless Chapter-to-Chapter Continuous Scroll (`src/main.rs`)**:
+  - Added `.on_scroll(...)` (`ScrollEvent`) boundary crossing in single-column Scroll mode with a `400ms` cooldown (`last_continuous_turn`), advancing to the top of `section + 1` at the bottom and stepping back to the bottom of `section - 1` (`pending_scroll_fraction = Some(1.0)`) at the top.
+- **TTS Voice Picker, Pause/Resume & Sleep Timer (`src/tts_controller.rs`, `src/main.rs`)**:
+  - Added `toggle_tts_pause()`, `cycle_tts_voice()` (persisted to `state.tts_voice_name`), and epoch-guarded `cycle_tts_sleep_timer()` (`Off / 15m / 30m / 60m`), exposed under **TTS controls** in the Typography popover.
+- **Reading Stats Dashboard & Daily Goals (`src/models.rs`, `src/dialogs.rs`, `src/library_view.rs`)**:
+  - Added `ReadingStats`, `compute_reading_stats()`, persisted `daily_goal_mins` (default `30`), a Library header **Stats** button, and `open_reading_stats_dialog()` showing book counts, total time, annotations, bookmarks, `-10m / +10m` goal adjustment, and top 5 most-read books.
+- **Auto-Scroll Mode (`src/main.rs`)**:
+  - Added `toggle_auto_scroll()` and `adjust_auto_scroll_speed()` (`10–200 px/s`, persisted to `state.auto_scroll_speed`) with a smooth `60ms` background tick loop and Typography popover controls.
+- **Configurable Reader Preferences & Per-Book Overrides (`src/models.rs`, `src/main.rs`)**:
+  - Added persisted `continuous_scroll` toggle (`Off` / `On`) and `BookDisplayOverride` (`per_book_overrides`) to save, restore on open, or clear layout/typography settings per book.
+
+### Changed & Improved
+- **Dependencies & CI (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `.github/workflows/ci.yml`)**:
+  - Updated 42 dependencies via `cargo update` (including `gpui-kit` `1.0.0` -> `1.1.0`, `gpui-fast*` `0.1.23` -> `0.1.24`, `tokio` `1.54.2` -> `1.55.0`, `uuid` `1.29.3` -> `1.30.0`, `zbus` `6.7.0` -> `6.8.0`).
+  - Upgraded `ebook-rs` from `0.22.0` to `0.23.1` and migrated API calls (`section()`, `resource_bytes()`, `tts_tokens()`, `section_by_href()`, `section_and_offset_by_cfi()`, `enable_lazy()`, `enable_mmap()`, `with_optimize_epub()`, `CaseSensitivity`, and `to_w3c_json*()` error mapping).
+  - Removed stale `office_oxide` comments in `deny.toml` and `.github/workflows/ci.yml`, and added a cross-platform `cargo test --locked --all-features` matrix job to CI.
+- **Networking & Persistence Hardening (`src/network.rs`, `src/config.rs`, `src/dev_log.rs`)**:
+  - Switched HTTP requests to shared `LazyLock<ureq::Agent>` instances (`HTTP_AGENT`, `DOWNLOAD_AGENT`) with explicit connect, response, and global timeouts, body size limits (`8 MiB` API / `128 MiB` downloads), `http://`/`https://` URL scheme validation, `%20` path-segment encoding (`url_encode_path`), and surfaced HTTP/timeout errors.
+  - Extracted `atomic_write()` in `src/config.rs` so `save_library_index()` writes atomically and logs errors; unified `legacy_config_path()` to use `directories::BaseDirs::config_dir()`.
+  - Recovered from poisoned log mutexes in `src/dev_log.rs` so debug logs continue after a panic.
+- **Logic & Robustness Fixes (`src/command_palette.rs`, `src/library.rs`, `src/html_utils.rs`, `src/scrubber.rs`, `src/models.rs`, `src/sidebar.rs`, `src/css_cascade.rs`, `src/dialogs.rs`, `src/export.rs`, `src/library_view.rs`, `src/actions.rs`, `src/main.rs`)**:
+  - Fixed Command Palette input normalization, percentage jump clamping/scaling (`total - 1`), and empty-query section caps so themes and actions remain reachable.
+  - Deduplicated hashes before indexing in `scan_folder_with_index()`, added canonical-path symlink cycle protection, normalized path separators (`\` -> `/`), and clamped `book_pct()` to `0..=100%`.
+  - Added tag-boundary checks (`is_tag_boundary`) in `src/html_utils.rs`, made `strip_element()` ASCII case-insensitive, fixed multi-codepoint Unicode case folding in `highlight_in_html()`, and escaped single quotes in image lightbox/clickable-image `href` attributes (`src/html_utils.rs`, `src/dialogs.rs`).
+  - Guarded `ProgressScrubber` progress and hover percentages with `.is_finite()` to prevent `NaN` layout geometry.
+  - Restricted `href_to_index()` suffix matching to `/` path-segment boundaries and updated `relink_recent_book()` to merge annotations and deduplicate/sort bookmarks on path collision.
+  - Added bounds checks before annotation removal and switched TOC/annotation/search jumps in `src/sidebar.rs` to `view.jump(...)` to preserve Back navigation history.
+  - Made `!important` stripping case-insensitive and whitespace-tolerant in `src/css_cascade.rs`.
+  - Hardened `sanitize_filename()` against Windows reserved device names and trailing dots/spaces, switched `build_sync_state()` annotation IDs to content hashes instead of shifting slice indices, deduplicated export format dispatch via `export_book_bytes_inner()`, and updated the stale `ebook-rs 0.21.0` doc comment in `src/export.rs`.
+  - Inferred OPDS download temp-file extensions from URLs, guarded empty title stems, and included entry indices in OPDS button `ElementId`s in `src/library_view.rs`.
+  - Switched keybindings in `src/actions.rs` from `ctrl-*` to `secondary-*` with a shared `mod_key()` display helper used in `show_shortcuts_modal()` and the empty-bookmarks hint.
+  - Fixed remaining UTF-8 mojibake (`â€¦` -> `…`, `â†’` -> `→`, `â† ` -> `←`) and removed non-test `.unwrap()` calls in `src/main.rs` (`cache.entry()`) and `src/renderer.rs`.
+- **Modularity & Performance (`src/reader_export.rs`, `src/reader_nav.rs`, `src/renderer_syntax.rs`, `src/renderer_tests.rs`, `src/library_view.rs`, `src/main.rs`)**:
+  - Extracted `src/reader_export.rs`, `src/reader_nav.rs`, `src/renderer_syntax.rs`, and `src/renderer_tests.rs` out of `src/main.rs` and `src/renderer.rs`.
+  - Cached missing-file checks off the UI thread via `ReaderView::missing_paths` and `refresh_missing_paths()`, replacing UI-thread `Path::exists()` calls in `src/library_view.rs`.
+
 ## [0.11.2] - 2026-12-18
 
 ### Added

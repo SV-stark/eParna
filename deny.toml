@@ -71,7 +71,7 @@ exceptions = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Only crates.io. This is what makes the `office_oxide` pin auditable: nothing
-# can be swapped for a git fork without this check failing.
+# Only crates.io. Nothing can be swapped for a git fork or alternate registry
+# without this check failing.
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []

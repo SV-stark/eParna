@@ -10,7 +10,10 @@ mod library;
 mod library_view;
 mod models;
 mod network;
+mod reader_export;
+mod reader_nav;
 mod renderer;
+mod renderer_syntax;
 mod scrubber;
 mod sidebar;
 mod tts_controller;
@@ -38,13 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::config::{load_library_index, load_state, save_library_index, save_state};
-use crate::export::{
-    build_sync_state, default_export_options, default_export_pipeline,
-    export_book_bytes_with_pipeline, export_koreader_progress, format_annotations_markdown,
-    format_annotations_w3c_json, format_book_info, format_citations, format_validation,
-    import_koreader_progress, merge_sync_state, optimize_book_epub3, sanitize_filename,
-    sort_annotations_by_cfi,
-};
+use crate::export::{format_book_info, format_validation, sort_annotations_by_cfi};
 use crate::html_utils::*;
 use crate::library::*;
 use crate::models::*;
@@ -217,6 +214,7 @@ pub(crate) struct ReaderView {
     pub(crate) toc_matches: Vec<(String, String, usize)>,
     pub(crate) covers: HashMap<String, String>,
     pub(crate) covers_backfilled: bool,
+    pub(crate) missing_paths: HashSet<String>,
 
     pub(crate) selection_status: String,
     pub(crate) reading_start: std::time::Instant,
@@ -249,6 +247,7 @@ pub(crate) struct ReaderView {
     pub(crate) cached_book_progress: Option<ebook_rs::BookProgress>,
     pub(crate) cached_footnotes: Vec<ebook_rs::footnote::Footnote>,
     pub(crate) pending_scroll_fraction: Option<f32>,
+    pub(crate) last_continuous_turn: Option<std::time::Instant>,
     pub(crate) busy_message: Option<String>,
     pub(crate) command_palette_open: bool,
     pub(crate) command_palette_selected: usize,
@@ -271,9 +270,14 @@ pub(crate) struct ReaderView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) tts_engine: Option<tts::Tts>,
     pub(crate) tts_speaking: bool,
+    pub(crate) tts_paused: bool,
     pub(crate) tts_rate: f32,
     pub(crate) tts_text: String,
     pub(crate) tts_active_snippet: Option<String>,
+    pub(crate) tts_sleep_minutes: u32,
+    pub(crate) tts_sleep_epoch: u64,
+    pub(crate) auto_scroll_active: bool,
+    pub(crate) auto_scroll_epoch: u64,
     pub(crate) open_tabs: Vec<OpenBookTab>,
     pub(crate) active_tab: usize,
     pub(crate) split_pane_open: bool,
@@ -281,7 +285,30 @@ pub(crate) struct ReaderView {
 }
 
 impl ReaderView {
+    pub(crate) fn refresh_missing_paths(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.state.recent.iter().map(|r| r.path.clone()).collect();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let missing: HashSet<String> = bg
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter(|p| !std::path::Path::new(p).exists())
+                        .collect()
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if view.missing_paths != missing {
+                    view.missing_paths = missing;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_covers(&mut self, cx: &mut Context<Self>) {
+        self.refresh_missing_paths(cx);
         if !self.covers_backfilled {
             self.covers_backfilled = true;
             let candidates: Vec<PathBuf> = self
@@ -507,6 +534,7 @@ impl ReaderView {
             toc_matches: Vec::new(),
             covers: HashMap::new(),
             covers_backfilled: false,
+            missing_paths: HashSet::new(),
             selection_status: String::new(),
             reading_start: std::time::Instant::now(),
             panel: Panel::None,
@@ -527,6 +555,7 @@ impl ReaderView {
             cached_book_progress: None,
             cached_footnotes: Vec::new(),
             pending_scroll_fraction: None,
+            last_continuous_turn: None,
             busy_message: None,
             command_palette_open: false,
             command_palette_selected: 0,
@@ -547,9 +576,14 @@ impl ReaderView {
             focus_handle: cx.focus_handle(),
             tts_engine: None,
             tts_speaking: false,
+            tts_paused: false,
             tts_rate: 1.0,
             tts_text: String::new(),
             tts_active_snippet: None,
+            tts_sleep_minutes: 0,
+            tts_sleep_epoch: 0,
+            auto_scroll_active: false,
+            auto_scroll_epoch: 0,
             open_tabs: Vec::new(),
             active_tab: 0,
             split_pane_open: false,
@@ -652,6 +686,7 @@ impl ReaderView {
                 if added > 0 {
                     view.save_state();
                     view.load_covers(cx);
+                    view.refresh_missing_paths(cx);
                     notify_simple(
                         window,
                         cx,
@@ -901,7 +936,7 @@ impl ReaderView {
                 let is_sfnt = lower.ends_with(".ttf") || lower.ends_with(".otf");
                 let is_webfont = lower.ends_with(".woff") || lower.ends_with(".woff2");
                 if (is_sfnt || is_webfont)
-                    && let Ok((bytes, _)) = book.get_resource_bytes(&item.full_path)
+                    && let Ok((bytes, _)) = book.resource_bytes(&item.full_path)
                     && !bytes.is_empty()
                     && total_bytes + bytes.len() <= 32 * 1024 * 1024
                 {
@@ -1043,6 +1078,16 @@ impl ReaderView {
         self.toc_state = Some(toc_state);
         self.active_toc_index = None;
         self.book = Some(book);
+        let book_key = path.to_string_lossy().to_string();
+        if let Some(ov) = self.state.per_book_overrides.get(&book_key).cloned() {
+            self.font_size = ov.font_size;
+            self.line_height = ov.line_height;
+            self.margin = ov.margin;
+            self.max_width = ov.max_width;
+            self.rtl_mode = ov.rtl_mode;
+            self.paginated_mode = ov.paginated_mode;
+            self.two_page = ov.two_page;
+        }
         self.book_path = Some(path);
         self.reading_start = std::time::Instant::now();
         self.search_results.clear();
@@ -1088,7 +1133,7 @@ impl ReaderView {
             book.position_from_progression((clamped / 100.0) as f64)
                 .map(|(idx, offset)| {
                     let frac = book
-                        .get_section(idx)
+                        .section(idx)
                         .ok()
                         .map(|s| (offset as f32 / s.char_count.max(1) as f32).clamp(0.0, 1.0))
                         .unwrap_or(0.0);
@@ -1143,10 +1188,10 @@ impl ReaderView {
                     *idx == self.current && *tm == theme_mode && *br == bionic_reading
                 })
                 .map(|(_, _, _, d)| d);
-            match book.get_section(self.current) {
+            match book.section(self.current) {
                 Ok(sec) => {
                     self.cached_word_count = book
-                        .get_tts_tokens(self.current)
+                        .tts_tokens(self.current)
                         .ok()
                         .filter(|t| !t.is_empty())
                         .map(|t| t.len())
@@ -1179,7 +1224,7 @@ impl ReaderView {
                 let img_cache_bg = std::sync::Arc::clone(&self.image_cache);
                 cx.background_executor()
                     .spawn(async move {
-                        if let Ok(sec) = book_bg.get_section(next_sec) {
+                        if let Ok(sec) = book_bg.section(next_sec) {
                             let dom = prepare_section_dom(
                                 &sec.processed_html,
                                 &book_bg,
@@ -1215,7 +1260,7 @@ impl ReaderView {
                     .detach();
             }
             if self.two_page
-                && let Ok(sec2) = book.get_section(self.current + 1)
+                && let Ok(sec2) = book.section(self.current + 1)
             {
                 self.cached_dom2 = Some((
                     self.current + 1,
@@ -1284,207 +1329,10 @@ impl ReaderView {
         if cfi.trim().is_empty() {
             return None;
         }
-        book.get_section_and_offset_by_cfi(cfi)
+        book.section_and_offset_by_cfi(cfi)
             .ok()
             .map(|(sec, _offset)| sec.index)
             .filter(|i| *i < book.sections().len())
-    }
-
-    fn next(&mut self, cx: &mut Context<Self>) {
-        if self.paginated_mode {
-            let step = if self.two_page { 2 } else { 1 };
-            if self.rtl_mode {
-                if self.current_page >= step {
-                    self.current_page -= step;
-                    cx.notify();
-                } else {
-                    self.prev_section(cx);
-                }
-            } else if self.current_page + step < self.total_pages {
-                self.current_page += step;
-                cx.notify();
-            } else {
-                self.next_section(cx);
-            }
-            return;
-        }
-        if self.rtl_mode {
-            self.prev_section(cx);
-        } else {
-            self.next_section(cx);
-        }
-    }
-
-    fn prev(&mut self, cx: &mut Context<Self>) {
-        if self.paginated_mode {
-            let step = if self.two_page { 2 } else { 1 };
-            if self.rtl_mode {
-                if self.current_page + step < self.total_pages {
-                    self.current_page += step;
-                    cx.notify();
-                } else {
-                    self.next_section(cx);
-                }
-            } else if self.current_page >= step {
-                self.current_page -= step;
-                cx.notify();
-            } else {
-                self.prev_section(cx);
-            }
-            return;
-        }
-        if self.rtl_mode {
-            self.next_section(cx);
-        } else {
-            self.prev_section(cx);
-        }
-    }
-
-    fn page_down(&mut self, cx: &mut Context<Self>) {
-        if self.paginated_mode {
-            self.next(cx);
-            return;
-        }
-        let max_y: f32 = self.scroll_handle.max_offset().y.into();
-        let cur_y: f32 = (-self.scroll_handle.offset().y).into();
-        if max_y > 1.0 && cur_y < max_y - 8.0 {
-            let vh: f32 = self.scroll_handle.bounds().size.height.into();
-            let step = (if vh > 100.0 { vh } else { 520.0 } * 0.88).max(120.0);
-            let next_y = (cur_y + step).min(max_y);
-            self.scroll_handle.set_offset(point(px(0.0), px(-next_y)));
-            cx.notify();
-        } else {
-            self.next(cx);
-        }
-    }
-
-    fn page_up(&mut self, cx: &mut Context<Self>) {
-        if self.paginated_mode {
-            self.prev(cx);
-            return;
-        }
-        let cur_y: f32 = (-self.scroll_handle.offset().y).into();
-        if cur_y > 8.0 {
-            let vh: f32 = self.scroll_handle.bounds().size.height.into();
-            let step = (if vh > 100.0 { vh } else { 520.0 } * 0.88).max(120.0);
-            let prev_y = (cur_y - step).max(0.0);
-            self.scroll_handle.set_offset(point(px(0.0), px(-prev_y)));
-            cx.notify();
-        } else {
-            self.prev(cx);
-        }
-    }
-
-    fn next_section(&mut self, cx: &mut Context<Self>) {
-        if let Some(book) = &self.book
-            && self.current + 1 < book.sections().len()
-        {
-            self.current += 1;
-            self.active_toc_index = None;
-            self.load_current(cx);
-            cx.notify();
-        }
-    }
-
-    fn prev_section(&mut self, cx: &mut Context<Self>) {
-        if self.current > 0 {
-            self.current -= 1;
-            self.active_toc_index = None;
-            self.load_current(cx);
-            cx.notify();
-        }
-    }
-
-    fn jump(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(book) = &self.book
-            && idx < book.sections().len()
-        {
-            if idx != self.current {
-                self.nav_history.push(self.current);
-                if self.nav_history.len() > 50 {
-                    self.nav_history.remove(0);
-                }
-            }
-            self.current = idx;
-            self.active_toc_index = None;
-            self.load_current(cx);
-            cx.notify();
-        }
-    }
-
-    fn jump_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.nav_history.pop()
-            && let Some(book) = &self.book
-            && prev < book.sections().len()
-        {
-            self.current = prev;
-            self.active_toc_index = None;
-            self.load_current(cx);
-            cx.notify();
-        }
-    }
-
-    fn do_search(&mut self, cx: &mut Context<Self>) {
-        let q = self.search_input.read(cx).value().to_string();
-        if q.trim().is_empty() {
-            return;
-        }
-        if let Some(book) = &self.book {
-            self.active_search_query = q.clone();
-            self.search_results = if self.search_regex {
-                book.search_regex_limited(&q, Some(500)).unwrap_or_default()
-            } else {
-                book.search_with_options(&q, self.search_case_sensitive, Some(500))
-            };
-            if let Some(r) = self.search_results.first() {
-                self.current = r.spine_index;
-            }
-            self.load_current(cx);
-            cx.notify();
-        }
-    }
-
-    fn toggle_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.book.is_none() {
-            return;
-        }
-        if let Some(pos) = self.bookmarks.iter().position(|&i| i == self.current) {
-            self.bookmarks.remove(pos);
-        } else {
-            self.bookmarks.push(self.current);
-            self.bookmarks.sort();
-        }
-        if let Some(path) = &self.book_path {
-            let key = path.to_string_lossy().to_string();
-            self.state.bookmarks.insert(key, self.bookmarks.clone());
-            self.save_state();
-        }
-        self.refresh_bookmark_state(window, cx);
-        cx.notify();
-    }
-
-    fn refresh_bookmark_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let labels: Vec<String> = self
-            .bookmarks
-            .iter()
-            .map(|&i| format!("Section {}", i + 1))
-            .collect();
-        if labels.is_empty() {
-            self.bookmark_state = None;
-        } else {
-            let st = cx.new(|cx| SelectState::new(labels, None, window, cx));
-            let sub = cx.subscribe(&st, |view, _state, event: &SelectEvent<_>, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event
-                    && let Some(num) = label
-                        .strip_prefix("Section ")
-                        .and_then(|s| s.parse::<usize>().ok())
-                {
-                    view.jump(num - 1, cx);
-                }
-            });
-            sub.detach();
-            self.bookmark_state = Some(st);
-        }
     }
 
     fn now_secs() -> String {
@@ -1655,6 +1503,7 @@ impl ReaderView {
 
     pub(crate) fn remove_recent(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.recent.retain(|r| r.path != path);
+        self.missing_paths.remove(&path);
         self.save_state();
         cx.notify();
     }
@@ -1749,7 +1598,7 @@ impl ReaderView {
                 .find(|f| f.target_id == frag || f.id == frag || f.href.ends_with(frag));
             if found.is_none()
                 && !path_part.is_empty()
-                && let Ok(sec) = book.get_section_by_href(path_part)
+                && let Ok(sec) = book.section_by_href(path_part)
             {
                 found = book
                     .footnotes_for_section(sec.index)
@@ -1770,7 +1619,7 @@ impl ReaderView {
         }
         if !path_part.is_empty()
             && let Some(book) = &self.book
-            && let Ok(sec) = book.get_section_by_href(path_part)
+            && let Ok(sec) = book.section_by_href(path_part)
         {
             let idx = sec.index;
             self.jump(idx, cx);
@@ -1996,119 +1845,6 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn export_sync_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_state();
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("eparna-sync.json")
-            .add_filter("JSON", &["json"])
-            .save_file()
-        {
-            let sync = build_sync_state(&self.state);
-            match serde_json::to_string_pretty(&sync)
-                .map_err(|e| e.to_string())
-                .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
-            {
-                Ok(()) => notify_simple(window, cx, "Sync exported", format!("{}", path.display())),
-                Err(e) => notify_simple(window, cx, "Sync export failed", e),
-            }
-        }
-        cx.notify();
-    }
-
-    fn import_sync_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    serde_json::from_str::<ebook_rs::SyncState>(&s).map_err(|e| e.to_string())
-                }) {
-                Ok(remote) => {
-                    let count = merge_sync_state(&mut self.state, &remote);
-                    self.save_state();
-                    notify_simple(
-                        window,
-                        cx,
-                        "Sync merged",
-                        format!("Updated {count} book(s)"),
-                    );
-                }
-                Err(e) => notify_simple(window, cx, "Sync import failed", e),
-            }
-        }
-        cx.notify();
-    }
-
-    fn export_koreader_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_state();
-        let Some(cur_path) = self
-            .book_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-        else {
-            notify_simple(
-                window,
-                cx,
-                "KOReader export",
-                "Open a book first".to_string(),
-            );
-            return;
-        };
-        if let Some(kr) = export_koreader_progress(&self.state, &cur_path, "eParna")
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("koreader-progress.json")
-                .add_filter("JSON", &["json"])
-                .save_file()
-        {
-            match serde_json::to_string_pretty(&kr)
-                .map_err(|e| e.to_string())
-                .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
-            {
-                Ok(()) => notify_simple(
-                    window,
-                    cx,
-                    "KOReader progress exported",
-                    format!("{}", path.display()),
-                ),
-                Err(e) => notify_simple(window, cx, "KOReader export failed", e),
-            }
-        }
-        cx.notify();
-    }
-
-    fn import_koreader_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| {
-                    serde_json::from_str::<ebook_rs::KoreaderProgress>(&s)
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(kr) => {
-                    let updated = import_koreader_progress(&mut self.state, &kr);
-                    self.save_state();
-                    notify_simple(
-                        window,
-                        cx,
-                        "KOReader progress imported",
-                        if updated {
-                            "Reading position updated".into()
-                        } else {
-                            "No matching book in library".into()
-                        },
-                    );
-                }
-                Err(e) => notify_simple(window, cx, "KOReader import failed", e),
-            }
-        }
-        cx.notify();
-    }
-
     fn cycle_highlight_color(&mut self, cx: &mut Context<Self>) {
         self.highlight_color = match self.highlight_color.as_str() {
             "yellow" => "green".into(),
@@ -2131,6 +1867,135 @@ impl ReaderView {
             cx.notify();
         }
     }
+    pub(crate) fn show_reading_stats_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stats = compute_reading_stats(&self.state);
+        let view = cx.entity().clone();
+        dialogs::open_reading_stats_dialog(
+            view,
+            stats,
+            |v, delta, cx| {
+                let next = (v.state.daily_goal_mins as i32 + delta).clamp(5, 600) as u32;
+                v.state.daily_goal_mins = next;
+                v.save_state();
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        self.auto_scroll_active = !self.auto_scroll_active;
+        self.auto_scroll_epoch = self.auto_scroll_epoch.wrapping_add(1);
+        if !self.auto_scroll_active || self.paginated_mode || self.show_library {
+            self.auto_scroll_active = false;
+            cx.notify();
+            return;
+        }
+        let epoch = self.auto_scroll_epoch;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                bg.timer(std::time::Duration::from_millis(60)).await;
+                let keep_going = view
+                    .update(cx, |v, cx| {
+                        if !v.auto_scroll_active
+                            || v.auto_scroll_epoch != epoch
+                            || v.paginated_mode
+                            || v.show_library
+                        {
+                            v.auto_scroll_active = false;
+                            return false;
+                        }
+                        let max_y: f32 = v.scroll_handle.max_offset().y.into();
+                        let cur_y: f32 = (-v.scroll_handle.offset().y).into();
+                        let step = (v.state.auto_scroll_speed * 0.06).max(0.5);
+                        if max_y > 1.0 && cur_y < max_y - 1.0 {
+                            let next_y = (cur_y + step).min(max_y);
+                            v.scroll_handle.set_offset(point(px(0.0), px(-next_y)));
+                            cx.notify();
+                            true
+                        } else if v.state.continuous_scroll
+                            && v.book
+                                .as_ref()
+                                .is_some_and(|b| v.current + 1 < b.sections().len())
+                        {
+                            v.next_section(cx);
+                            true
+                        } else {
+                            v.auto_scroll_active = false;
+                            cx.notify();
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_auto_scroll_speed(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.state.auto_scroll_speed = (self.state.auto_scroll_speed + delta).clamp(10.0, 200.0);
+        self.save_state();
+        cx.notify();
+    }
+
+    pub(crate) fn save_book_display_override(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = &self.book_path else {
+            return;
+        };
+        let key = path.to_string_lossy().to_string();
+        self.state.per_book_overrides.insert(
+            key,
+            BookDisplayOverride {
+                font_size: self.font_size,
+                line_height: self.line_height,
+                margin: self.margin,
+                max_width: self.max_width,
+                rtl_mode: self.rtl_mode,
+                paginated_mode: self.paginated_mode,
+                two_page: self.two_page,
+            },
+        );
+        self.save_state();
+        notify_simple(
+            window,
+            cx,
+            "Book preferences saved",
+            "Current layout & typography will restore whenever this book opens.".into(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn clear_book_display_override(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = &self.book_path else {
+            return;
+        };
+        let key = path.to_string_lossy().to_string();
+        if self.state.per_book_overrides.remove(&key).is_some() {
+            self.save_state();
+            notify_simple(
+                window,
+                cx,
+                "Book override cleared",
+                "This book will now use your global display preferences.".into(),
+            );
+            cx.notify();
+        }
+    }
+
     pub(crate) fn show_about_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let about = format!(
             "eParna v{}\n{}\n\n\
@@ -2148,17 +2013,19 @@ impl ReaderView {
     }
 
     fn show_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let help = "\
+        let m = mod_key();
+        let help = format!(
+            "\
 Keyboard Shortcuts:
 
 Navigation:
-  â†’ / PgDown / Space   Next section (or Previous in Manga RTL)
-  â† / PgUp / Shift+Spc Previous section (or Next in Manga RTL)
-  Alt + â† / Backspace  Jump back to previous location
+  → / PgDown / Space   Next section (or Previous in Manga RTL)
+  ← / PgUp / Shift+Spc Previous section (or Next in Manga RTL)
+  Alt + ← / Backspace  Jump back to previous location
   Home                 Jump to beginning of book
   End                  Jump to end of book
-  Ctrl + O             Open book file
-  Ctrl + L             Return to Library
+  {m} + O             Open book file
+  {m} + L             Return to Library
   z                    Toggle Zen / Distraction-free reading mode
   F11                  Toggle Fullscreen
   Esc                  Close dialog / exit Zen mode / return to library
@@ -2168,28 +2035,29 @@ Reading & Display:
   - / _                Decrease font size
   m                    Cycle theme (Light, Dark, OLED Black, Sepia, Nord, Solarized, E-Ink)
   r                    Toggle Manga / RTL reading flow
-  Ctrl + F             Find in current chapter
+  {m} + F             Find in current chapter
   v                    Read aloud / Stop OS Text-to-Speech
 
 Sidebars & Panels:
-  Ctrl + \\            Toggle sidebar visibility
+  {m} + \\            Toggle sidebar visibility
   t                    Table of Contents sidebar
   s                    Search in book sidebar
   a                    Annotations & Highlights sidebar
   d                    Dictionary & Reference sidebar
-  b / Ctrl + B         Toggle Bookmark for current section
-  p / Ctrl + P         Toggle Typography & Reading Settings popover
-  Ctrl + C             Copy selected text
-  ? / F1               This Keyboard Shortcuts cheatsheet";
+  b / {m} + B         Toggle Bookmark for current section
+  p / {m} + P         Toggle Typography & Reading Settings popover
+  {m} + C             Copy selected text
+  ? / F1               This Keyboard Shortcuts cheatsheet"
+        );
 
-        self.show_modal("Keyboard shortcuts", help.into(), window, cx);
+        self.show_modal("Keyboard shortcuts", help, window, cx);
     }
     fn toggle_two_page(&mut self, cx: &mut Context<Self>) {
         self.two_page = !self.two_page;
         if self.two_page {
             if self.cached_dom2.is_none()
                 && let Some(book) = &self.book
-                && let Ok(sec2) = book.get_section(self.current + 1)
+                && let Ok(sec2) = book.section(self.current + 1)
             {
                 self.cached_dom2 = Some((
                     self.current + 1,
@@ -2227,342 +2095,6 @@ Sidebars & Panels:
         self.sync_state();
         self.load_current(cx);
         cx.notify();
-    }
-
-    fn export_book_as(
-        &mut self,
-        label: &str,
-        ext: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(book) = &self.book else {
-            return;
-        };
-        let stem = sanitize_filename(&book.metadata().title);
-        let filter_ext = match ext {
-            "kepub.epub" => "epub",
-            "webpub.json" => "json",
-            _ => ext,
-        };
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.{ext}"))
-            .add_filter(label, &[filter_ext])
-            .save_file();
-        let Some(path) = chosen else {
-            return;
-        };
-        let book_clone = std::sync::Arc::clone(book);
-        let label_s = label.to_string();
-        self.busy_message = Some(format!("Exporting {label_s}â€¦"));
-        cx.notify();
-        let bg = cx.background_executor().clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let res = bg
-                .spawn(async move {
-                    let opts = default_export_options();
-                    let pipeline = default_export_pipeline();
-                    let bytes =
-                        export_book_bytes_with_pipeline(&book_clone, &path, &opts, &pipeline)
-                            .map_err(|e| e.to_string())?;
-                    let n = bytes.len();
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((path, n))
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.busy_message = None;
-                match res {
-                    Ok((path, n)) => notify_simple(
-                        window,
-                        cx,
-                        "Exported Book",
-                        format!("{} ({n} bytes)", path.display()),
-                    ),
-                    Err(e) => notify_simple(window, cx, "Export failed", e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn export_book_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(book) = &self.book else {
-            return;
-        };
-        let stem = sanitize_filename(&book.metadata().title);
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.epub"))
-            .add_filter("EPUB 3", &["epub"])
-            .add_filter("Kobo KEPUB", &["kepub.epub", "kepub"])
-            .add_filter("Amazon KFX", &["kfx"])
-            .add_filter("Kindle MOBI", &["mobi"])
-            .add_filter("Kindle AZW3", &["azw3"])
-            .add_filter("PDF Document", &["pdf"])
-            .add_filter("Markdown", &["md"])
-            .add_filter("Plain Text", &["txt"])
-            .add_filter("HTML5", &["html"])
-            .add_filter("Word DOCX", &["docx"])
-            .add_filter("OpenDocument ODT", &["odt"])
-            .add_filter("Rich Text RTF", &["rtf"])
-            .add_filter("FictionBook 2", &["fb2"])
-            .add_filter("PowerPoint PPTX", &["pptx"])
-            .add_filter("LaTeX", &["tex"])
-            .add_filter("Typst", &["typ"])
-            .add_filter("AsciiDoc", &["adoc"])
-            .add_filter("Org-mode", &["org"])
-            .add_filter("reStructuredText", &["rst"])
-            .add_filter("HTMLZ / TXTZ", &["htmlz", "txtz"])
-            .add_filter("OEB / ZIP", &["oeb", "zip"])
-            .add_filter(
-                "Legacy (LIT/PDB/PMLZ/RB/TCR)",
-                &["lit", "pdb", "pmlz", "rb", "tcr"],
-            )
-            .add_filter("RAG Chunks JSON", &["json"])
-            .save_file();
-        let Some(path) = chosen else {
-            return;
-        };
-        let book_clone = std::sync::Arc::clone(book);
-        self.busy_message = Some("Exporting bookâ€¦".into());
-        cx.notify();
-        let bg = cx.background_executor().clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let res = bg
-                .spawn(async move {
-                    let opts = default_export_options();
-                    let pipeline = default_export_pipeline();
-                    let bytes =
-                        export_book_bytes_with_pipeline(&book_clone, &path, &opts, &pipeline)
-                            .map_err(|e| e.to_string())?;
-                    let n = bytes.len();
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((path, n))
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.busy_message = None;
-                match res {
-                    Ok((path, n)) => notify_simple(
-                        window,
-                        cx,
-                        "Exported Book",
-                        format!("{} ({n} bytes)", path.display()),
-                    ),
-                    Err(e) => notify_simple(window, cx, "Export failed", e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn optimize_epub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(book) = &self.book else {
-            return;
-        };
-        let stem = sanitize_filename(&book.metadata().title);
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.optimized.epub"))
-            .add_filter("EPUB 3", &["epub"])
-            .save_file();
-        let Some(path) = chosen else {
-            return;
-        };
-        let book_clone = std::sync::Arc::clone(book);
-        self.busy_message = Some("Optimizing EPUB 3â€¦".into());
-        cx.notify();
-        let bg = cx.background_executor().clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let res = bg
-                .spawn(async move {
-                    let (bytes, report) =
-                        optimize_book_epub3(&book_clone).map_err(|e| e.to_string())?;
-                    let n = bytes.len();
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((path, n, report))
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                view.busy_message = None;
-                match res {
-                    Ok((path, n, report)) => notify_simple(
-                        window,
-                        cx,
-                        "Saved Optimized EPUB",
-                        format!(
-                            "{} ({n} bytes \u{00b7} saved {} B, {} deduped assets, {} purged CSS rules)",
-                            path.display(),
-                            report.saved_bytes,
-                            report.deduplicated_assets_count,
-                            report.purged_css_rules_count
-                        ),
-                    ),
-                    Err(e) => notify_simple(window, cx, "Optimize failed", e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn citations_body(&self) -> Option<String> {
-        self.book.as_deref().map(format_citations)
-    }
-
-    fn annotations_to_markdown(&self, title: &str, author: &str) -> String {
-        format_annotations_markdown(title, author, &self.annotations)
-    }
-
-    fn copy_annotations_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self
-            .book
-            .as_ref()
-            .map(|b| b.metadata().title.clone())
-            .unwrap_or_else(|| "Untitled".into());
-        let author = self
-            .book
-            .as_ref()
-            .map(|b| b.metadata().creator().to_string())
-            .unwrap_or_default();
-        let md = self.annotations_to_markdown(&title, &author);
-        cx.write_to_clipboard(ClipboardItem::new_string(md));
-        self.selection_status = "Copied notes to clipboard as Markdown".into();
-        notify_simple(
-            window,
-            cx,
-            "Copied Notes",
-            "Formatted Markdown notes copied to clipboard".into(),
-        );
-    }
-
-    fn export_annotations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self
-            .book
-            .as_ref()
-            .map(|b| b.metadata().title.clone())
-            .unwrap_or_else(|| "Untitled".into());
-        let author = self
-            .book
-            .as_ref()
-            .map(|b| b.metadata().creator().to_string())
-            .unwrap_or_default();
-        let filename = format!(
-            "{}_notes.md",
-            title
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == ' ' || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>()
-        );
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(&filename)
-            .add_filter("Markdown", &["md", "markdown"])
-            .add_filter("W3C Web Annotations (JSON)", &["json"])
-            .save_file();
-        if let Some(path) = chosen {
-            let is_json = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            if is_json && let Some(book) = &self.book {
-                match format_annotations_w3c_json(book, &self.annotations, &self.bookmarks) {
-                    Ok(json) => {
-                        let ok = std::fs::write(&path, json).is_ok();
-                        notify_simple(
-                            window,
-                            cx,
-                            if ok {
-                                "Saved W3C Annotations"
-                            } else {
-                                "Export Failed"
-                            },
-                            format!("{}", path.display()),
-                        );
-                    }
-                    Err(e) => notify_simple(window, cx, "Export Failed", e),
-                }
-            } else {
-                let out = self.annotations_to_markdown(&title, &author);
-                let ok = std::fs::write(&path, out).is_ok();
-                notify_simple(
-                    window,
-                    cx,
-                    if ok { "Saved Notes" } else { "Export Failed" },
-                    format!("{}", path.display()),
-                );
-            }
-        }
-    }
-
-    fn export_search_results_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(book) = &self.book else {
-            return;
-        };
-        if self.search_results.is_empty() {
-            return;
-        }
-        let filename = format!("{}_search.json", sanitize_filename(&book.metadata().title));
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(&filename)
-            .add_filter("Readium Search JSON", &["json"])
-            .save_file();
-        if let Some(path) = chosen {
-            match book.to_readium_search_json(&self.search_results, &self.active_search_query) {
-                Ok(json) => {
-                    let ok = std::fs::write(&path, json).is_ok();
-                    notify_simple(
-                        window,
-                        cx,
-                        if ok {
-                            "Saved Readium Search JSON"
-                        } else {
-                            "Export Failed"
-                        },
-                        format!("{}", path.display()),
-                    );
-                }
-                Err(e) => notify_simple(window, cx, "Export Failed", e.to_string()),
-            }
-        }
-    }
-
-    fn export_annotations_w3c_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(book) = &self.book else {
-            return;
-        };
-        let filename = format!(
-            "{}_annotations.json",
-            sanitize_filename(&book.metadata().title)
-        );
-        let chosen = rfd::FileDialog::new()
-            .set_file_name(&filename)
-            .add_filter("W3C Web Annotations (JSON)", &["json"])
-            .save_file();
-        if let Some(path) = chosen {
-            match format_annotations_w3c_json(book, &self.annotations, &self.bookmarks) {
-                Ok(json) => {
-                    let ok = std::fs::write(&path, json).is_ok();
-                    notify_simple(
-                        window,
-                        cx,
-                        if ok {
-                            "Saved W3C Annotations"
-                        } else {
-                            "Export Failed"
-                        },
-                        format!("{}", path.display()),
-                    );
-                }
-                Err(e) => notify_simple(window, cx, "Export Failed", e),
-            }
-        }
     }
 }
 
@@ -3395,7 +2927,189 @@ impl Render for ReaderView {
                     .tooltip("Increase TTS speed")
                     .on_click(cx.listener(|v, _, window, cx| v.adjust_tts_rate(0.1, window, cx)))
                     .into_any_element(),
-            ));
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("TTS controls"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("tts-pause")
+                                    .xsmall()
+                                    .outline()
+                                    .label(if self.tts_paused {
+                                        "Resume"
+                                    } else if self.tts_speaking {
+                                        "Pause"
+                                    } else {
+                                        "Play"
+                                    })
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        if v.tts_speaking || v.tts_paused {
+                                            v.toggle_tts_pause(window, cx);
+                                        } else {
+                                            v.toggle_tts(window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("tts-voice")
+                                    .xsmall()
+                                    .outline()
+                                    .label(if self.state.tts_voice_name.is_empty() {
+                                        "Voice: Default".to_string()
+                                    } else {
+                                        format!(
+                                            "Voice: {}",
+                                            truncate(&self.state.tts_voice_name, 10)
+                                        )
+                                    })
+                                    .tooltip("Cycle OS TTS voice")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.cycle_tts_voice(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("tts-sleep")
+                                    .xsmall()
+                                    .outline()
+                                    .label(if self.tts_sleep_minutes == 0 {
+                                        "Sleep: Off".to_string()
+                                    } else {
+                                        format!("Sleep: {}m", self.tts_sleep_minutes)
+                                    })
+                                    .tooltip("Cycle TTS sleep timer")
+                                    .on_click(
+                                        cx.listener(|v, _, _, cx| v.cycle_tts_sleep_timer(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(Separator::horizontal().color(palette.border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Continuous scroll"),
+                    )
+                    .child(
+                        TabBar::new("typo-cont-scroll")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(if self.state.continuous_scroll { 1 } else { 0 })
+                            .on_click(cx.listener(|v, &idx, _, cx| {
+                                v.state.continuous_scroll = idx == 1;
+                                v.save_state();
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Off"))
+                            .child(Tab::new().label("On")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Auto-scroll"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("as-toggle")
+                                    .xsmall()
+                                    .outline()
+                                    .label(if self.auto_scroll_active {
+                                        "Stop"
+                                    } else {
+                                        "Start"
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| v.toggle_auto_scroll(cx))),
+                            )
+                            .child(
+                                Button::new("as-dec")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Slower auto-scroll")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.adjust_auto_scroll_speed(-10.0, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(format!("{:.0}", self.state.auto_scroll_speed)),
+                            )
+                            .child(
+                                Button::new("as-inc")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Faster auto-scroll")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.adjust_auto_scroll_speed(10.0, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("This book"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("book-ov-save")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Remember settings")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.save_book_display_override(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("book-ov-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.clear_book_display_override(window, cx)
+                                    })),
+                            ),
+                    ),
+            );
 
         typography_popover = typography_popover.child(
             div()
@@ -3600,7 +3314,7 @@ impl Render for ReaderView {
         let fxl_max_w = self
             .book
             .as_ref()
-            .and_then(|b| b.get_section(self.current).ok())
+            .and_then(|b| b.section(self.current).ok())
             .and_then(|s| match (s.viewport_width, s.viewport_height) {
                 (Some(vw), Some(vh)) if vw > 0.0 && vh > 0.0 => {
                     Some((viewport_h * (vw as f32 / vh as f32)).clamp(240.0, max_width))
@@ -3685,14 +3399,21 @@ impl Render for ReaderView {
                 };
                 let rendered = {
                     let mut cache = self.prepared_render_cache.borrow_mut();
-                    let prepared_ref = if let Some((existing_key, _)) = cache.get(&section_idx)
-                        && existing_key == &cache_key
-                    {
-                        &cache.get(&section_idx).unwrap().1
-                    } else {
-                        let prepared = PreparedDom::build(dom, &cfg);
-                        cache.insert(section_idx, (cache_key, prepared));
-                        &cache.get(&section_idx).unwrap().1
+                    let prepared_ref = match cache.entry(section_idx) {
+                        std::collections::hash_map::Entry::Occupied(occ)
+                            if occ.get().0 == cache_key =>
+                        {
+                            &occ.into_mut().1
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut occ) => {
+                            let prepared = PreparedDom::build(dom, &cfg);
+                            occ.insert((cache_key, prepared));
+                            &occ.into_mut().1
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let prepared = PreparedDom::build(dom, &cfg);
+                            &vac.insert((cache_key, prepared)).1
+                        }
                     };
                     if let Some(p_idx) = page_idx_override {
                         let (el, total_p) = prepared_ref.render_page(
@@ -3730,6 +3451,39 @@ impl Render for ReaderView {
                                 .h_full()
                                 .overflow_y_scroll()
                                 .track_scroll(&self.scroll_handle)
+                                .on_scroll(cx.listener(|v, ev: &ScrollEvent, _window, cx| {
+                                    if !v.state.continuous_scroll || v.paginated_mode || v.two_page
+                                    {
+                                        return;
+                                    }
+                                    let delta_y: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+                                    if delta_y.abs() < 2.0 {
+                                        return;
+                                    }
+                                    let now = std::time::Instant::now();
+                                    if let Some(last) = v.last_continuous_turn
+                                        && now.duration_since(last)
+                                            < std::time::Duration::from_millis(400)
+                                    {
+                                        return;
+                                    }
+                                    let max_y: f32 = v.scroll_handle.max_offset().y.into();
+                                    let cur_y: f32 = (-v.scroll_handle.offset().y).into();
+                                    if delta_y < 0.0 && cur_y >= max_y - 2.0 {
+                                        let has_next = v
+                                            .book
+                                            .as_ref()
+                                            .is_some_and(|b| v.current + 1 < b.sections().len());
+                                        if has_next {
+                                            v.last_continuous_turn = Some(now);
+                                            v.next_section(cx);
+                                        }
+                                    } else if delta_y > 0.0 && cur_y <= 2.0 && v.current > 0 {
+                                        v.last_continuous_turn = Some(now);
+                                        v.prev_section(cx);
+                                        v.pending_scroll_fraction = Some(1.0);
+                                    }
+                                }))
                                 .py_2()
                                 .child(rendered),
                         )
@@ -3895,11 +3649,11 @@ impl Render for ReaderView {
             let split_html = self
                 .book
                 .as_ref()
-                .and_then(|b| b.get_section(split_sec).ok())
+                .and_then(|b| b.section(split_sec).ok())
                 .map(|s| s.raw_html)
                 .unwrap_or_default();
             let split_dom = self.book.as_ref().and_then(|b| {
-                b.get_section(split_sec).ok().map(|s| {
+                b.section(split_sec).ok().map(|s| {
                     prepare_section_dom(
                         &s.raw_html,
                         b,

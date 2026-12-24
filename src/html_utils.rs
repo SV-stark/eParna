@@ -22,6 +22,10 @@ pub fn find_tag_end(tag_and_rest: &str) -> Option<usize> {
     None
 }
 
+fn is_tag_boundary(tail: &str, tag_len: usize) -> bool {
+    matches!(tail[tag_len..].chars().next(), Some(c) if c == '>' || c == '/' || c.is_whitespace())
+}
+
 /// Pin unsized illustrations to the reading column width.
 pub fn constrain_images(html: &str, column_px: f32) -> String {
     if !html.contains("<img") {
@@ -33,6 +37,11 @@ pub fn constrain_images(html: &str, column_px: f32) -> String {
     while let Some(pos) = rest.find("<img") {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
+        if !is_tag_boundary(tail, 4) {
+            out.push_str("<img");
+            rest = &tail[4..];
+            continue;
+        }
         let end = find_tag_end(tail).unwrap_or(tail.len());
         let tag = &tail[..end];
         if tag.contains("width=") || tag.contains("style=") {
@@ -113,23 +122,31 @@ pub fn highlight_in_html(html: &str, query: &str, style: &str) -> String {
             continue;
         }
 
-        // Check if query matches starting at i
-        let mut matches = true;
-        if i + query_chars.len() <= chars.len() {
-            for k in 0..query_chars.len() {
-                if chars[i + k].to_lowercase().next() != Some(query_chars[k]) {
-                    matches = false;
+        // Check if query matches starting at i (handles multi-char Unicode lowercasing).
+        let mut matched_len = 0usize;
+        let mut qi = 0usize;
+        let mut ci = i;
+        while qi < query_chars.len() && ci < chars.len() {
+            let mut ok = true;
+            for lc in chars[ci].to_lowercase() {
+                if query_chars.get(qi) != Some(&lc) {
+                    ok = false;
                     break;
                 }
+                qi += 1;
             }
-        } else {
-            matches = false;
+            if !ok {
+                qi = usize::MAX;
+                break;
+            }
+            ci += 1;
+            matched_len = ci - i;
         }
 
-        if matches {
-            let matched_text: String = chars[i..i + query_chars.len()].iter().collect();
+        if qi == query_chars.len() && matched_len > 0 {
+            let matched_text: String = chars[i..i + matched_len].iter().collect();
             out.push_str(&format!("<mark style=\"{style}\">{matched_text}</mark>"));
-            i += query_chars.len();
+            i += matched_len;
         } else {
             out.push(chars[i]);
             i += 1;
@@ -186,8 +203,8 @@ pub fn prepare_section_html(
     }
 }
 
-/// Wrap every `<img>` in an `<a href="img:...">` so clicking an image opens
-/// the lightbox modal.
+/// Wrap every `<img>` in an `<a href='img:...'>` so clicking an image opens
+/// the lightbox modal. Escapes single quotes and skips non-`<img>` prefixes.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn make_images_clickable(html: &str) -> String {
     if !html.contains("<img") {
@@ -198,11 +215,17 @@ pub fn make_images_clickable(html: &str) -> String {
     while let Some(pos) = rest.find("<img") {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
+        if !is_tag_boundary(tail, 4) {
+            out.push_str("<img");
+            rest = &tail[4..];
+            continue;
+        }
         let end = find_tag_end(tail).unwrap_or(tail.len());
         let tag = &tail[..end];
         let src = extract_img_src(tag);
         if let Some(src) = src {
-            out.push_str(&format!("<a href='img:{}'>", src));
+            let escaped = src.replace('\'', "&#39;");
+            out.push_str(&format!("<a href='img:{escaped}'>"));
             out.push_str(tag);
             out.push_str("</a>");
         } else {
@@ -231,7 +254,7 @@ pub fn extract_img_src(tag: &str) -> Option<String> {
 /// Best-effort print-page label for the current section, from the book's
 /// page list (EPUB 2 NCX / EPUB 3 nav).
 pub fn current_page_label(book: &Book, current: usize) -> Option<String> {
-    let sec = book.get_section(current).ok()?;
+    let sec = book.section(current).ok()?;
     let href = sec.href.clone();
     let full = sec.full_path.clone();
     book.page_list()
@@ -244,35 +267,40 @@ pub fn current_page_label(book: &Book, current: usize) -> Option<String> {
         .map(|p| format!("p. {}", p.page))
 }
 
-/// Remove every `<tag …>…</tag>` block, keeping everything around it.
+/// Remove every `<tag …>…</tag>` block (ASCII case-insensitive), keeping
+/// everything around it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn strip_element(html: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    if !html.contains(&open) {
+    let open = format!("<{}", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains(&open) {
         return html.to_string();
     }
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(start) = rest.find(&open) {
-        let tail = &rest[start..];
-        let after = tail[open.len()..].chars().next();
-        let is_tag = matches!(after, Some(c) if c == '>' || c == '/' || c.is_whitespace());
-        if !is_tag {
-            out.push_str(&rest[..start + open.len()]);
-            rest = &tail[open.len()..];
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(&open) {
+        let start = pos + rel;
+        let tail_lower = &lower[start..];
+        let tail = &html[start..];
+        if !is_tag_boundary(tail_lower, open.len()) {
+            out.push_str(&html[pos..start + open.len()]);
+            pos = start + open.len();
             continue;
         }
-        out.push_str(&rest[..start]);
-        match tail.find(&close) {
-            Some(end) => rest = &tail[end + close.len()..],
+        out.push_str(&html[pos..start]);
+        match tail_lower.find(&close) {
+            Some(end) => pos = start + end + close.len(),
             None => match find_tag_end(tail) {
-                Some(gt) => rest = &tail[gt..],
-                None => rest = "",
+                Some(gt) => pos = start + gt,
+                None => {
+                    pos = html.len();
+                    break;
+                }
             },
         }
     }
-    out.push_str(rest);
+    out.push_str(&html[pos..]);
     out
 }
 
@@ -290,6 +318,11 @@ pub fn inline_svg_images(html: &str, book: &Book, section_path: &str) -> String 
     while let Some(pos) = rest.find("<image") {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
+        if !is_tag_boundary(tail, 6) {
+            out.push_str("<image");
+            rest = &tail[6..];
+            continue;
+        }
         let end = find_tag_end(tail).unwrap_or(tail.len());
         let tag = &tail[..end];
         match image_href(tag) {
@@ -333,7 +366,7 @@ pub fn image_resource(book: &Book, dir: &str, href: &str) -> Option<(Vec<u8>, &'
         return None;
     }
     for candidate in [resolve_relative(dir, href), href.to_string()] {
-        if let Ok(hit) = book.get_resource_bytes(&candidate) {
+        if let Ok(hit) = book.resource_bytes(&candidate) {
             return Some(hit);
         }
     }
@@ -400,5 +433,20 @@ mod tests {
         let prepared = prepare_section_html(&inlined, &book, "", &[], None, "Light", false);
         assert!(!prepared.contains("<head>"));
         assert!(prepared.contains(r#"<p class="lead" style="font-style: italic">Hello</p>"#));
+    }
+
+    #[test]
+    fn test_strip_element_case_insensitive_and_tag_boundaries() {
+        let html = "<HEAD><title>T</title></HEAD><p>ok</p><img-card src=\"x\"></img-card>";
+        assert_eq!(
+            strip_element(html, "head"),
+            "<p>ok</p><img-card src=\"x\"></img-card>"
+        );
+        assert_eq!(
+            constrain_images("<img-card src=\"x\"></img-card>", 400.0),
+            "<img-card src=\"x\"></img-card>"
+        );
+        let clickable = make_images_clickable(r#"<img src="it's.png">"#);
+        assert!(clickable.contains("href='img:it&#39;s.png'"));
     }
 }
