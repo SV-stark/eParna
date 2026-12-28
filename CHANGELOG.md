@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-28
+
+### Added
+- **GPUI Kit 1.2.0 Component Adoption (`src/dialogs.rs`, `src/main.rs`)**:
+  - Added a `92×92` `RadialBarChart` daily-goal & reading breakdown ring (with `accessibility_label`) to `open_reading_stats_dialog()`.
+  - Adopted `StatusBar` and `LiveRegion` (`reader-status-left-live`, `reader-status-center-live`) for the bottom reading status bar so assistive technology announces chapter, search, and TTS updates.
+
+### Fixed
+- **macOS CI & Release Timeouts (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Added `timeout-minutes: 45` on CI `clippy`, `test`, and `build` jobs and `timeout-minutes: 60` on Release `build-local-artifacts` to prevent `macos-latest` (`aarch64-apple-darwin`) runner cancellations.
+
 ## [0.13.0] - 2026-12-28
 
 ### Added
