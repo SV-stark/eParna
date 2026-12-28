@@ -111,7 +111,9 @@ jobs:
       # - 1 "global" task that builds universal installers
       # - N "local" tasks that build each platform's binaries and platform-specific installers
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
-    runs-on: ${{ contains(matrix.targets, 'aarch64-apple-darwin') && 'macos-latest' || matrix.runner }}
+    # Use macos-15-intel (x86_64) instead of macos-latest (arm64) while GitHub arm64 runners hit capacity limits;
+    # cross-compiles aarch64-apple-darwin cleanly via rustup target.
+    runs-on: ${{ contains(matrix.targets, 'aarch64-apple-darwin') && 'macos-15-intel' || matrix.runner }}
     timeout-minutes: 60
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
@@ -135,6 +137,9 @@ jobs:
       - name: Ensure latest stable Rust toolchain
         if: ${{ !matrix.container }}
         uses: dtolnay/rust-toolchain@stable
+      - name: Add aarch64-apple-darwin target for cross-compile
+        if: ${{ contains(matrix.targets, 'aarch64-apple-darwin') }}
+        run: rustup target add aarch64-apple-darwin
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
