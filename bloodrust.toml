@@ -1,0 +1,30 @@
+# bloodrust.toml: budgets and proof commands for bench, gate and agents.
+# See https://bloodrust.dev/llms.txt for schema and criteria.
+version = 1
+
+[budgets]
+max_compile_secs = 300
+max_median_ms = 10000
+max_dev_rebuild_secs = 15.0
+require_oracle_pass = true
+require_safety_comments = true
+
+[build]
+command = "cargo check --locked"
+
+[bench]
+command = "cargo test --locked"
+runs = 3
+
+[oracle]
+command = "cargo test --locked"
+
+[gate]
+miri = true
+
+[pgo]
+profile = "bloodrust"
+
+[ci_cost]
+enabled = false
+source_file = "src/main.rs"

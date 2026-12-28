@@ -1,4 +1,5 @@
 use crate::models::{Annotation, PersistedState, RecentBook};
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// Sanitize a book title for use as a default export filename stem.
@@ -160,13 +161,14 @@ pub fn format_xray(book: &ebook_rs::Book) -> String {
         } else {
             chapters.join(", ")
         };
-        out.push_str(&format!(
-            "\n• {} [{}] — {} mention(s) · sec {}\n",
+        let _ = writeln!(
+            out,
+            "\n• {} [{}] — {} mention(s) · sec {}",
             entity.name, entity.kind, entity.count, ch_summary
-        ));
+        );
         let excerpt = entity.first_appearance.excerpt.trim();
         if !excerpt.is_empty() {
-            out.push_str(&format!("  \"{excerpt}\"\n"));
+            let _ = writeln!(out, "  \"{excerpt}\"");
         }
     }
     out.trim_end().to_string()
@@ -419,19 +421,19 @@ pub fn format_annotations_markdown(
 ) -> String {
     let mut out = String::new();
     out.push_str("---\n");
-    out.push_str(&format!("title: \"{}\"\n", title.replace('"', "\\\"")));
+    let _ = writeln!(out, "title: \"{}\"", title.replace('"', "\\\""));
     if !author.is_empty() {
-        out.push_str(&format!("author: \"{}\"\n", author.replace('"', "\\\"")));
+        let _ = writeln!(out, "author: \"{}\"", author.replace('"', "\\\""));
     }
     out.push_str("tags:\n  - reading-notes\n  - eParna\n");
     out.push_str("---\n\n");
-    out.push_str(&format!("# Reading Notes: {title}\n\n"));
+    let _ = write!(out, "# Reading Notes: {title}\n\n");
     if annotations.is_empty() {
         out.push_str("_No annotations yet._\n");
         return out;
     }
     for (i, a) in annotations.iter().enumerate() {
-        out.push_str(&format!("### Item #{}\n\n", i + 1));
+        let _ = write!(out, "### Item #{}\n\n", i + 1);
         let badge = match a.color.as_str() {
             "green" => "Green",
             "blue" => "Blue",
@@ -439,7 +441,8 @@ pub fn format_annotations_markdown(
             "purple" => "Purple",
             _ => "Yellow",
         };
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "*Section {} · {} · Color: {} · Date: {}*\n\n",
             a.section + 1,
             if a.is_highlight() {
@@ -449,7 +452,7 @@ pub fn format_annotations_markdown(
             },
             badge,
             a.created
-        ));
+        );
         if !a.quote.trim().is_empty() {
             for line in a.quote.trim().lines() {
                 out.push_str("> ");
@@ -459,7 +462,7 @@ pub fn format_annotations_markdown(
             out.push('\n');
         }
         if !a.note.trim().is_empty() {
-            out.push_str(&format!("**Note:** {}\n\n", a.note));
+            let _ = write!(out, "**Note:** {}\n\n", a.note);
         }
     }
     out
@@ -509,50 +512,50 @@ pub fn format_book_info(
     let m = book.metadata();
     let mut out = format!("{}\n", m.title);
     if !m.creators.is_empty() {
-        out.push_str(&format!("{}\n", m.creators.join(", ")));
+        let _ = writeln!(out, "{}", m.creators.join(", "));
     }
     if let Some(p) = m.publisher() {
-        out.push_str(&format!("{p}\n"));
+        let _ = writeln!(out, "{p}");
     }
-    out.push_str(&format!("{} sections\n", book.sections().len()));
+    let _ = writeln!(out, "{} sections", book.sections().len());
 
     if book.locations().total_locations > 0 {
-        out.push_str(&format!(
-            "Readium locations: {}\n",
+        let _ = writeln!(
+            out,
+            "Readium locations: {}",
             book.locations().total_locations
-        ));
+        );
     }
     let ade_count = book.ade_page_count();
     if ade_count > 0 {
-        out.push_str(&format!("ADE synthetic pages: {ade_count}\n"));
+        let _ = writeln!(out, "ADE synthetic pages: {ade_count}");
     }
     let total_mins = book.book_reading_time_minutes(None);
     if total_mins > 0.0 {
         let rounded = total_mins.round() as u32;
         if rounded >= 60 {
-            out.push_str(&format!(
-                "Estimated reading time: ~{}h {}m\n",
+            let _ = writeln!(
+                out,
+                "Estimated reading time: ~{}h {}m",
                 rounded / 60,
                 rounded % 60
-            ));
+            );
         } else {
-            out.push_str(&format!(
-                "Estimated reading time: ~{} min\n",
-                rounded.max(1)
-            ));
+            let _ = writeln!(out, "Estimated reading time: ~{} min", rounded.max(1));
         }
     }
 
     if let Ok(sec) = book.section(current_section) {
         if let (Some(w), Some(h)) = (sec.viewport_width, sec.viewport_height) {
-            out.push_str(&format!("Page size: {:.0} × {:.0} pt\n", w, h));
+            let _ = writeln!(out, "Page size: {:.0} × {:.0} pt", w, h);
         }
         let analytics = ebook_rs::ReadingAnalytics::analyze_text(&sec.plain_text);
         if analytics.word_count > 0 {
-            out.push_str(&format!(
-                "Section analytics: {} words · ~{:.1} min · difficulty {:.1}/10\n",
+            let _ = writeln!(
+                out,
+                "Section analytics: {} words · ~{:.1} min · difficulty {:.1}/10",
                 analytics.word_count, analytics.reading_time_minutes, analytics.difficulty_score
-            ));
+            );
             if !analytics.top_keywords.is_empty() {
                 let kws: Vec<&str> = analytics
                     .top_keywords
@@ -560,14 +563,14 @@ pub fn format_book_info(
                     .take(5)
                     .map(|(k, _)| k.as_str())
                     .collect();
-                out.push_str(&format!("Top keywords: {}\n", kws.join(", ")));
+                let _ = writeln!(out, "Top keywords: {}", kws.join(", "));
             }
         }
     }
 
     if let Some(r) = recent_entry {
         let mins = r.reading_time_secs / 60;
-        out.push_str(&format!("Time read: {mins} min\n"));
+        let _ = writeln!(out, "Time read: {mins} min");
     }
 
     if !book.media_overlays().is_empty() {

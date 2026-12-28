@@ -125,4 +125,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --locked --release
+        # Use ThinLTO (profile.dist) in CI to avoid ~20m fat LTO on every PR/push;
+        # tagged releases still build with the release/dist pipeline.
+        run: cargo build --locked --profile dist

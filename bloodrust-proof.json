@@ -1,0 +1,92 @@
+{
+  "schema": "bloodrust-proof/v1",
+  "tool": "cargo-bloodrust",
+  "version": "0.4.0",
+  "timestamp_unix": 1798472660,
+  "os": "windows",
+  "arch": "x86_64",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "git_commit": "fb8d42003d551b10120595fa1424aab8189ed204",
+  "config": "bloodrust.toml",
+  "root": ".",
+  "runs": 1,
+  "budgets": {
+    "max_compile_secs": 300.0,
+    "max_binary_bytes": null,
+    "max_wasm_bytes": null,
+    "max_median_ms": 10000.0,
+    "max_target_mb": null,
+    "max_cold_release_secs": null,
+    "max_dev_rebuild_secs": 15.0,
+    "max_release_rebuild_secs": null,
+    "require_oracle_pass": true,
+    "require_safety_comments": true
+  },
+  "build": {
+    "command": "cargo check --locked",
+    "exit_code": 0,
+    "passed": true,
+    "secs": 224.404
+  },
+  "artifacts": {
+    "binary": null,
+    "wasm": null
+  },
+  "bench": {
+    "command": "cargo test --locked",
+    "runs": 1,
+    "samples_ms": [
+      4866.987
+    ],
+    "min_ms": 4866.987,
+    "median_ms": 4866.987,
+    "p95_ms": 4866.987,
+    "failed_runs": 0
+  },
+  "oracle": {
+    "command": "cargo test --locked",
+    "exit_code": 0,
+    "passed": true,
+    "secs": 4.711
+  },
+  "vs_blood": null,
+  "ci_cost": null,
+  "checks": [
+    {
+      "name": "build command",
+      "status": "pass",
+      "actual": 0,
+      "budget": 0,
+      "message": ""
+    },
+    {
+      "name": "max_compile_secs",
+      "status": "pass",
+      "actual": 224.404,
+      "budget": 300.0,
+      "message": ""
+    },
+    {
+      "name": "bench command",
+      "status": "pass",
+      "actual": 0,
+      "budget": 0,
+      "message": ""
+    },
+    {
+      "name": "max_median_ms",
+      "status": "pass",
+      "actual": 4866.987,
+      "budget": 10000.0,
+      "message": ""
+    },
+    {
+      "name": "oracle parity",
+      "status": "pass",
+      "actual": 0,
+      "budget": 0,
+      "message": ""
+    }
+  ],
+  "passed": true
+}

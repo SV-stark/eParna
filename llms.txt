@@ -1,0 +1,34 @@
+# eParna
+
+> A fast, lightweight, cross-platform desktop ebook reader written in pure Rust using `gpui-kit` (`gpui-fast`) and `ebook-rs`.
+
+- Repo: https://github.com/SV-stark/eParna
+- Edition: 2024, MSRV: 1.95, License: MIT
+
+## Build, Test, and Verify
+
+- Format check: `cargo fmt --all -- --check`
+- Lint (strict): `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- Tests: `cargo test --locked` (CI also runs `--all-features`)
+- Release build: `cargo build --locked --release`
+- Supply-chain audit: `cargo deny check all`
+
+## Profiles & Safety Lints
+
+- `dev`: `debug = "line-tables-only"`, `[profile.dev.package."*"] opt-level = 2`.
+- `release`: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `strip = true`.
+- `dist`: `inherits = "release"`, `lto = "thin"`, `codegen-units = 1`, `strip = true`.
+- `bloodrust`: opt-in benchmark/PGO profile (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, `strip = true`).
+- Unsafe discipline: `[lints.rust] unsafe_code = "forbid"` — zero `unsafe` code in `src/`.
+
+## Local Config
+
+`.cargo/config.toml` (untracked) configures `lld-link.exe` on `x86_64-pc-windows-msvc`.
+
+## bloodrust Verification
+
+- `cargo bloodrust audit --strict --json`
+- `cargo bloodrust cache-audit --strict --json`
+- `cargo bloodrust gate --json`
+- `cargo bloodrust bench`
+- `cargo bloodrust score --json`

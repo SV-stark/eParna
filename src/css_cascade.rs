@@ -764,51 +764,53 @@ pub fn insert_soft_hyphens(text: &str, lang: &str) -> String {
         return text.to_string();
     };
     let mut out = String::with_capacity(text.len() + 32);
-    let mut word = String::new();
-    let flush_word = |w: &mut String, dest: &mut String| {
+    let flush_word = |w: &str, dest: &mut String| {
         if w.is_empty() {
             return;
         }
         let char_count = w.chars().count();
         let all_upper = w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
         if char_count >= 6 && !all_upper {
-            let hyphenated = with_hyphenator(hyph_lang, |dict| {
+            let wrote = with_hyphenator(hyph_lang, |dict| {
                 let breaks = dict.hyphenate(w).breaks;
                 if breaks.is_empty() {
-                    return None;
+                    return false;
                 }
-                let mut buf = String::with_capacity(w.len() + breaks.len() * 2);
                 let mut prev = 0usize;
                 for b in breaks {
                     if b > prev && b < w.len() && w.is_char_boundary(b) {
-                        buf.push_str(&w[prev..b]);
-                        buf.push('\u{00AD}');
+                        dest.push_str(&w[prev..b]);
+                        dest.push('\u{00AD}');
                         prev = b;
                     }
                 }
-                buf.push_str(&w[prev..]);
-                Some(buf)
+                dest.push_str(&w[prev..]);
+                true
             })
-            .flatten();
-            if let Some(h) = hyphenated {
-                dest.push_str(&h);
-            } else {
+            .unwrap_or(false);
+            if !wrote {
                 dest.push_str(w);
             }
         } else {
             dest.push_str(w);
         }
-        w.clear();
     };
-    for ch in text.chars() {
+    let mut word_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
         if ch.is_alphabetic() {
-            word.push(ch);
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
         } else {
-            flush_word(&mut word, &mut out);
+            if let Some(start) = word_start.take() {
+                flush_word(&text[start..idx], &mut out);
+            }
             out.push(ch);
         }
     }
-    flush_word(&mut word, &mut out);
+    if let Some(start) = word_start {
+        flush_word(&text[start..], &mut out);
+    }
     out
 }
 

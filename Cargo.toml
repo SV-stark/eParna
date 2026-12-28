@@ -1,6 +1,6 @@
 [package]
 name = "eparna"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 # Minimum supported Rust version. Edition 2024 requires Rust 1.85 or newer,
 # ebook-rs 0.19.0 requires Rust 1.88, and the locked dependency graph
@@ -49,14 +49,14 @@ inspector = ["gpui-kit/inspector"]
 profiler = ["gpui-kit/profiler"]
 
 [dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = [
+gpui-kit = { version = "1.2.0", default-features = false, features = [
     "gpui-fast",
     "component",
     "assets",
     "x11",
     "web-threads",
 ] }
-ebook-rs = { version = "0.23.1", default-features = false, features = [
+ebook-rs = { version = "0.24.0", default-features = false, features = [
     "serde",
     "opds",
     "pdf",
@@ -79,10 +79,13 @@ ureq = "3"
 embed-resource = "3.0"
 
 [dev-dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = [
+gpui-kit = { version = "1.2.0", default-features = false, features = [
     "gpui-fast",
     "test-support",
 ] }
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -90,8 +93,23 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = true
+codegen-units = 1
+strip = true
+
+# Opt-in extreme-performance profile for local/PGO benchmarking (bloodrust).
+[profile.bloodrust]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
 
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
 lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

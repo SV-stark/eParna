@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-28
+
+### Added
+- **Bloodrust Performance, Verification & Agent Setup (`bloodrust.toml`, `llms.txt`, `.github/workflows/bloodrust.yml`)**:
+  - Added `bloodrust.toml` with `[budgets]`, `[build]`, `[bench]`, `[oracle]` (`cargo test --locked`), `[gate]`, and `[pgo]`.
+  - Added root `llms.txt` documenting build/test/verify commands, profiles, `#![forbid(unsafe_code)]` discipline, and `cargo bloodrust` verification.
+  - Added `.github/workflows/bloodrust.yml` CI workflow running `cache-audit --strict --json`, `gate --json`, and `score --json`.
+  - Generated verified proof receipt (`bloodrust-proof.json`, `bloodrust-proof.md`).
+  - Bloodrust score jumped from **`6 / 100` (`Baseline`)** to **`74 / 100` (`Crimson`)** (`meets_bloodrust_criteria: true`; `83 / 100` with Windows MSVC `lld-link.exe` counted).
+
+### Changed & Improved
+- **Dependencies (`Cargo.toml`, `Cargo.lock`)**:
+  - Upgraded `gpui-kit` (`1.0.0` → **`1.2.0`**) and `ebook-rs` (`0.23.1` → **`0.24.0`**).
+  - Updated 46 locked packages via `cargo update` (including `gpui-base 1.2.0`, `gpui-component* 1.2.0`, `gpui-kit-assets 1.2.0`, `gpui-fast* 0.1.25`, `flate2 1.2.0`, `ureq 3.6.1`, `tokio 1.55.1`, `thiserror 2.0.27`, `zbus 5.19.1 / 6.9.0`, `proc-macro2 1.0.113`, `syn 3.0.12`, `cc 1.16.0`).
+  - Verified `hyphenation 0.8.4` only exposes `embed_all` and `embed_en-us`; retained `embed_all` to preserve multilingual hyphenation.
+- **Profiles, Lints & CI (`Cargo.toml`, `.github/workflows/ci.yml`)**:
+  - Added `[profile.dev]` (`debug = "line-tables-only"`), added `codegen-units = 1` and `strip = true` to `[profile.release]` and `[profile.dist]`, added opt-in `[profile.bloodrust]` (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, `strip = true`), and set `[lints.rust] unsafe_code = "forbid"`.
+  - Switched `.github/workflows/ci.yml`'s `build` job to `cargo build --locked --profile dist` (ThinLTO) to reduce PR/main CI build times.
+- **Hot-Path Allocation Reduction (`src/css_cascade.rs`, `src/export.rs`)**:
+  - Rewrote `insert_soft_hyphens()` to slice words directly from `&str` and write straight into `out`, eliminating per-word heap allocations.
+  - Replaced `out.push_str(&format!(...))` calls in `src/export.rs` (X-Ray formatting, Markdown annotation export, book info summary) with zero-alloc `write!`/`writeln!`.
+
 ## [0.12.0] - 2026-12-24
 
 ### Added
