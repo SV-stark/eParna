@@ -4043,33 +4043,30 @@ impl Render for ReaderView {
                 on_seek: scrubber_seek,
             })
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(status_left_line),
+                gpui_kit::component::status_bar::StatusBar::new()
+                    .bg(palette.surface)
+                    .border_t_0()
+                    .px_0()
+                    .py_0()
+                    .left(
+                        gpui_kit::component::live_region::LiveRegion::new(
+                            "reader-status-left-live",
+                            status_left_line,
+                        )
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.muted),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(status_center),
+                        gpui_kit::component::live_region::LiveRegion::new(
+                            "reader-status-center-live",
+                            status_center,
+                        )
+                        .text_xs()
+                        .text_color(palette.muted),
                     )
-                    .child(
+                    .right(
                         h_flex()
-                            .flex_1()
-                            .justify_end()
                             .gap_0p5()
                             .items_center()
                             .child(

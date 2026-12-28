@@ -4,6 +4,7 @@ use gpui_kit::base::{SelectableText, h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
+    chart::RadialBarChart,
     dialog::DialogButtonProps,
     input::{Input, InputState},
     scroll::ScrollableElement as _,
@@ -12,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, Focusable as _, ImageSource, InteractiveElement as _, IntoElement as _,
-    ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window, div, img, rems,
+    ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window, div, img, px, rems,
 };
 
 use crate::export::is_supported_output_format;
@@ -478,8 +479,71 @@ pub fn open_reading_stats_dialog<V: 'static>(
                 )
         };
 
+        let goal_max = stats.daily_goal_mins.max(1) as f64;
+        let goal_data = vec![
+            (
+                "Total",
+                (total_mins as f64).min(goal_max),
+                cx.theme().primary,
+            ),
+            (
+                "Reading",
+                stats.reading_count as f64 / stats.total_books.max(1) as f64 * goal_max,
+                cx.theme().chart_2,
+            ),
+            (
+                "Finished",
+                stats.finished_count as f64 / stats.total_books.max(1) as f64 * goal_max,
+                cx.theme().chart_3,
+            ),
+        ];
+
         let mut body = v_flex()
             .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .p_2p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div().w(px(92.0)).h(px(92.0)).flex_shrink_0().child(
+                            RadialBarChart::new(goal_data)
+                                .id("reading-stats-radial-goal")
+                                .accessibility_label(format!(
+                                    "Reading progress: {total_mins} min read, daily goal {} min",
+                                    stats.daily_goal_mins
+                                ))
+                                .value(|(_, v, _)| *v)
+                                .max_value(goal_max)
+                                .color(|(_, _, c)| *c)
+                                .interactive(false),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!("Daily goal: {} min", stats.daily_goal_mins)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Total read: {time_str} · {} reading · {} finished",
+                                        stats.reading_count, stats.finished_count
+                                    )),
+                            ),
+                    ),
+            )
             .child(
                 h_flex()
                     .gap_2()
